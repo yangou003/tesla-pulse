@@ -220,6 +220,11 @@ python3 -m unittest discover -s tests -p "test_*.py"
 
 ---
 
+「遇到部署问题或 Bug，欢迎在 Issues 提交并附上 docker logs tesla-pulse 日志」
+
+
+---
+
 ## 隐私与免责声明
 
 - **100% 本地自部署与隐私承诺**：本项目不包含任何遥测上报、分析统计或中转服务器。你的 Tesla Token、地图 API Key、推送密钥及全部车辆历史轨迹与账单数据，**仅保存在你自己 NAS 的本地目录（`./data`）中**，绝不经过本项目作者或任何第三方服务器。
