@@ -66,21 +66,29 @@
 
 > 以下界面截图基于 **100% 虚构演示数据** 生成（不含任何个人隐私、真实车辆信息与实际坐标）。
 
-**PC 端驾驶舱主览**
+### PC 端驾驶舱主览
 
 <p align="center">
   <img src="assets/screenshots/overview-desktop.png" alt="PC 端车辆总览" width="100%" />
 </p>
 
-**多端与核心分析视图**
+### 核心分析视图
 
-| 手机端车辆总览 | 休眠与掉电审计 |
+| 休眠与掉电审计 | 电池健康与全季能耗 |
 | :---: | :---: |
-| <img src="assets/screenshots/overview-mobile.png" alt="手机端车辆总览" width="240" /> | <img src="assets/screenshots/sleep-audit.png" alt="休眠与掉电审计" width="100%" /> |
+| <img src="assets/screenshots/sleep-audit.png" alt="休眠与掉电审计" width="100%" /> | <img src="assets/screenshots/battery-health.png" alt="电池健康与全季能耗" width="100%" /> |
 
-| 电池健康与全季能耗 | 用车报告海报（支持导出 PNG） |
-| :---: | :---: |
-| <img src="assets/screenshots/battery-health.png" alt="电池健康与全季能耗" width="100%" /> | <img src="assets/screenshots/wrapped-report.png" alt="年度用车报告海报" width="100%" /> |
+### 年度用车报告海报（支持一键导出 PNG）
+
+<p align="center">
+  <img src="assets/screenshots/wrapped-report.png" alt="年度用车报告海报" width="100%" />
+</p>
+
+### 手机端 PWA 竖屏总览
+
+<p align="center">
+  <img src="assets/screenshots/overview-mobile.png" alt="手机端车辆总览" width="320" />
+</p>
 
 ---
 
