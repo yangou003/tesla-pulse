@@ -1,0 +1,25 @@
+services:
+  tesla-pulse:
+    image: ghcr.io/yangou003/tesla-pulse:latest
+    # 如需本地源码构建，可取消下面 build 注释并注释掉 image 行
+    # build: .
+    container_name: tesla-pulse
+    restart: unless-stopped
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      - APP_PORT=${APP_PORT:-8090}
+      - DB_PATH=${DB_PATH:-/data/tesla_pulse.db}
+      - TIMEZONE=${TIMEZONE:-Asia/Shanghai}
+      - COLLECTOR_DEFAULT_ENABLED=${COLLECTOR_DEFAULT_ENABLED:-false}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+    ports:
+      - "${APP_PORT:-8090}:8090"
+    volumes:
+      - ./data:/data:rw
+      # [可选] 导入历史 TeslaMate SQL 备份时，可取消注释并替换为你的备份目录路径（只读挂载）
+      # - /path/to/teslamate/backups:/import:ro

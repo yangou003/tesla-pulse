@@ -1,0 +1,50 @@
+# Environment & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+.secret_key
+
+# Runtime data, backups & databases
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sql
+*.sql.gz
+*.sql.bz2
+*.dump
+push_config.json
+backup_config.json
+
+# Local private docs, comparisons & task artifacts
+HANDOFF.md
+新旧对比/
+.gemini-task/
+docs/
+scripts/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# OS, editor & temporary files
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.swo
+*.log
+*.tmp
+.tmp_*
+.vscode/
+.idea/
