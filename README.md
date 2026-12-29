@@ -1,35 +1,79 @@
+<div align="center">
+
 # Tesla Pulse · 特斯拉私有数据中心
 
 面向个人车主的轻量级、单容器自部署特斯拉车辆数据分析与防唤醒采集平台。  
-基于 **FastAPI + SQLite (WAL) + 原生前端 / PWA**，零外部数据库依赖，开箱即可在群晖 NAS、飞牛 fnOS 或任意 Linux 主机上稳定运行。
+基于 **FastAPI + SQLite (WAL) + 原生前端 / PWA**，零外部数据库依赖，开箱即可在群晖、飞牛 fnOS、绿联或任意 Linux 主机上稳定运行。
+
+<p>
+  <a href="https://github.com/yangou003/tesla-pulse/actions/workflows/docker-publish.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/yangou003/tesla-pulse/docker-publish.yml?branch=main&label=Docker%20Build&logo=githubactions&logoColor=white" alt="Docker Build" />
+  </a>
+  <img src="https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-2496ED?logo=docker&logoColor=white" alt="Docker Multi-Arch" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/github/license/yangou003/tesla-pulse?color=10b981" alt="MIT License" />
+  </a>
+  <a href="https://github.com/yangou003/tesla-pulse/releases">
+    <img src="https://img.shields.io/github/v/release/yangou003/tesla-pulse?include_prereleases&label=Release&color=3b82f6" alt="Latest Release" />
+  </a>
+</p>
+
+</div>
+
+---
+
+## 为什么选择 Tesla Pulse
+
+对比传统的「PostgreSQL + Grafana + Mosquitto + 采集器」多容器方案，Tesla Pulse 专为**个人车主与家用 NAS** 做了极致精简与本土化体验优化：
+
+| 对比维度 | Tesla Pulse（本项目） | 传统多容器方案（如默认 TeslaMate） |
+| :--- | :--- | :--- |
+| **容器数量与资源占用** | **单容器**搞定看板、采集、分析与备份，通常只需几百 MB 内存 | 通常需 3～4 个容器协同运行，内存与维护成本较高 |
+| **数据库与备份安全** | **免装外部数据库**，数据存在单个 `tesla_pulse.db` 文件中；内置**每日自动安全热备份**（在线快照 + 完整性校验 + 旧快照自动轮换） | 需单独维护 PostgreSQL 容器，定期导出 `.sql` 备份，新手易踩升级或权限坑 |
+| **本土化能力** | **原生中文驾驶舱**、高德地图 JS API 2.0 适配、跨午夜分时电价（TOU）、油电花费对比、中国区 API 开箱即用 | 默认偏英文与海外生态（OSM/Nominatim），分时电价与中文地址体验需自行折腾 |
+| **休眠与低温洞察** | **默认关闭采集防误触**；休眠健康评分、6 大停放掉电归因、LFP/NMC 低温锁电追踪与全温区能耗对比 | 需自行查阅 Grafana 多张分散仪表盘，无内置中文诊断简报 |
+| **手机锁屏推送** | **原生 PWA + 锁屏实时推送**（异常掉电、唤醒、充完电直达手机通知栏，不依赖微信/企业微信中转） | 需额外配置 MQTT + Home Assistant 或第三方消息通道 |
+| **部署门槛** | 复制一段 Compose 文本粘贴即用，免建多个配置文件 | 需配置多服务互联、数据库密码与 Grafana 插件/数据源 |
 
 ---
 
 ## 核心亮点
 
-- **单容器轻量替代多容器方案**：一个容器内置 Web 看板、数据分析 API、防唤醒采集器与定时安全热备，无需部署 PostgreSQL、Grafana 与 Mosquitto。
-- **SQLite 本地透明数据中心**：数据保存在挂载目录的单个 `tesla_pulse.db` 文件中，支持预聚合热力图索引、表结构体积一览、流式导出，以及内置 **SQLite Online Backup API 每日自动安全热备份 + 旧快照自动轮换**（避免直接硬拷贝 WAL 库造成损坏）。
-- **防唤醒低功耗采集引擎**：严格遵守防唤醒状态机（`offline`/`asleep` 仅走非唤醒轻检接口，怠速静默期暂停 `vehicle_data`），默认关闭采集，确保不会误唤醒爱车或消耗停放续航。
+- **单容器轻量架构**：一个镜像内置 Web 看板、数据分析接口、防唤醒采集器与定时热备，无需额外安装数据库或消息队列。
+- **SQLite 本地透明数据中心**：全部历史记录保存在挂载目录的单个 `tesla_pulse.db` 文件中，支持表体积一览、流式导出，以及内置 **在线安全热备份**（使用 SQLite 官方 Online Backup API 生成静态快照并校验完整性，**不会影响采集运行，也不怕直接硬拷文件损坏数据**）。
+- **防唤醒低功耗采集引擎**：`offline` / `asleep` 状态下仅调用官方非唤醒轻检接口，怠速静默期自动暂停高频轮询；首次启动默认关闭采集，杜绝误唤醒或平白掉电。
 - **中文驾驶舱与深度分析**：
   - **车辆总览**：Apple / Tesla Bento 驾驶舱，实时/最近状态、SOC、续航、车内外温控、四轮胎压、今日/本月里程增量、本箱电实跑与动态驻车/充电/行驶监测。
-  - **行程与足迹**：行程筛选与详情轨迹（支持高德 JS API 2.0 / Mapbox / Leaflet）、一箱电实跑周期、统一时间线、全量足迹热力图（DPR 像素级对齐，兼容 Windows 非整数缩放）。
-  - **充电与账单**：快慢充统计、电量加权充电效率与损耗、地理围栏（支持固定电价与跨午夜分时电价 TOU）、手动改价锁定、油电花费对比。
+  - **行程与足迹**：行程筛选与详情轨迹（支持高德 JS API 2.0 / Mapbox / Leaflet）、一箱电实跑周期、统一时间线、全量足迹热力图（**高清屏幕像素级对齐，修复 Windows 125%/150% 系统缩放下热力图漂移问题**）。
+  - **充电与账单**：快慢充统计、电量加权充电效率与损耗、地理围栏（固定电价 / 跨午夜分时电价 TOU）、手动改价锁定、油电花费对比。
   - **电池健康与全季能耗**：LFP / NMC 满充表显续航趋势（可切换过滤 `<0°C` 低温样本）、全温区能耗与达成率、速度区间电耗、动能回收节能率与回收时长占比双口径统计。
   - **休眠与掉电审计**：休眠健康评分、状态时间轴、6 大停放掉电归因、前置零掉电静置剥离、低温锁电回温释放闭环追踪、一键生成诊断简报。
   - **用车年报 / 月报与 OTA**：年度/月度总结海报（支持一键导出 PNG）、OTA 更新时间线与发布说明。
-- **支持 TeslaMate 历史备份无损导入**：内置流式导入器，可直接读取 TeslaMate PostgreSQL `.sql` / `.sql.gz` 备份（跳过 `tokens` 等敏感表，复用原库 `addresses` 不刷外部逆地理 API），零门槛无缝迁移。
-- **多端 PWA 与 Web Push 实时通知**：适配 PC、iPad 与 iPhone 竖屏；配置 HTTPS 后支持安装到手机主屏幕，并基于标准 RFC 8291 + VAPID 实现原生锁屏推送通知（异常告警、唤醒/休眠、充完电等）。
-- **多账号与权限控制**：支持管理员与只读家庭成员（`viewer`）账号分离，保护采集器与系统配置安全。
+- **支持 TeslaMate 历史备份无损导入**：内置流式导入器，可直接读取 TeslaMate 的 `.sql` / `.sql.gz` 备份（自动跳过登录令牌等敏感表，并复用原库已有地址缓存，不刷爆外部地图 API 额度）。
+- **多端 PWA 与手机锁屏推送**：适配 PC、iPad 与 iPhone 竖屏；配好 HTTPS 域名后可「添加到主屏幕」获得类似原生 App 的全屏体验，并基于 **浏览器原生加密推送协议（Web Push 标准，无需经过第三方 App 中转）** 直接在手机锁屏接收异常告警、唤醒/休眠及充完电通知。
+- **多账号与权限控制**：支持管理员与只读家庭成员（`viewer`）账号分离，避免误触采集器与系统参数。
 
 ---
 
 ## 界面预览
 
-> 🚧 截图占位区：作者后续将补充打码脱敏后的多端界面预览图。
+> 🚧 截图占位区：作者后续将上传打码脱敏后的多端实拍图至 `docs/screenshots/`。
 
-| 车辆总览（PC / 手机） | 休眠与掉电审计 | 电池健康与全季能耗 | 年度用车报告海报 |
-| :---: | :---: | :---: | :---: |
-| _待补充截图_ | _待补充截图_ | _待补充截图_ | _待补充截图_ |
+**PC 端驾驶舱主览**
+
+| ![PC 端车辆总览](docs/screenshots/overview-desktop.png) |
+| :---: |
+| _待补充截图：`docs/screenshots/overview-desktop.png`_ |
+
+**多端与核心分析视图**
+
+| 手机端车辆总览 | 休眠与掉电审计 |
+| :---: | :---: |
+| _待补充截图：`docs/screenshots/overview-mobile.png`_ | _待补充截图：`docs/screenshots/sleep-audit.png`_ |
+
+| 电池健康与全季能耗 | 用车报告海报（支持导出 PNG） |
+| :---: | :---: |
+| _待补充截图：`docs/screenshots/battery-health.png`_ | _待补充截图：`docs/screenshots/wrapped-report.png`_ |
 
 ---
 
@@ -37,47 +81,100 @@
 
 本项目提供 **`linux/amd64` 与 `linux/arm64` 双架构镜像**：`ghcr.io/yangou003/tesla-pulse:latest`。
 
-### 方式一：通用 Docker Compose（推荐）
+### 方式一：群晖 / 飞牛 fnOS / 绿联等可视化部署（推荐，免建 `.env` 文件）
 
-1. 创建项目目录并下载配置模板：
-   ```bash
-   mkdir -p tesla-pulse/data && cd tesla-pulse
-   curl -fsSL https://raw.githubusercontent.com/yangou003/tesla-pulse/main/docker-compose.yml -o docker-compose.yml
-   curl -fsSL https://raw.githubusercontent.com/yangou003/tesla-pulse/main/.env.example -o .env
-   chmod 600 .env
-   ```
-2. 编辑 `.env`，至少修改以下必填项：
-   - `AUTH_USERNAME`：管理员登录用户名
-   - `AUTH_PASSWORD`：管理员强密码
-   - `JWT_SECRET`：随机签名密钥（可用 `openssl rand -hex 32` 生成）
-   - `PUID` / `PGID`：宿主机用户/组 ID（Linux / 飞牛常见 `1000:1000`，群晖管理员常见 `1026:100`）
-3. 启动容器：
-   ```bash
-   docker compose up -d
-   ```
-4. 浏览器访问 `http://<你的NAS-IP>:8090`，使用你在 `.env` 中设置的账号密码登录。
+无需在 SSH 或文件管理器里折腾隐藏的 `.env` 文件，也无需担心拉取 GitHub 原始文件超时。  
+直接在 NAS 的 **Docker / Container Manager → 项目 → 新增 Compose 项目** 中，新建一个空文件夹（并提前在里面建好 `data` 子文件夹），粘贴以下内容，**改好标有「务必修改」的 2 项即可启动**：
 
-### 方式二：群晖 Synology（Container Manager）
+```yaml
+services:
+  tesla-pulse:
+    image: ghcr.io/yangou003/tesla-pulse:latest
+    container_name: tesla-pulse
+    restart: unless-stopped
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # 服务端口（宿主机与容器默认均为 8090）
+      - APP_PORT=8090
+      # 数据库文件路径（一般保持默认）
+      - DB_PATH=/data/tesla_pulse.db
+      # 默认时区
+      - TIMEZONE=Asia/Shanghai
+      # 宿主机文件权限映射 UID:GID：
+      # 飞牛 fnOS / 绿联 / 通用 Linux 常见为 1000:1000；群晖 DSM 管理员常见为 1026:100
+      - PUID=1000
+      - PGID=1000
+      # [务必修改] 首次登录管理员账号与强密码
+      - AUTH_USERNAME=admin
+      - AUTH_PASSWORD=请改为你的强密码
+      # [务必修改] 登录签名密钥（请随便输入一串 32 位以上的随机字母数字）
+      - JWT_SECRET=请改为32位以上的随机字符串_例如openssl_rand_hex_32
+      # [可选] 默认关闭实时采集，避免刚装好就误唤醒车辆或与旧 TeslaMate 冲突
+      - COLLECTOR_DEFAULT_ENABLED=false
+      # [可选] 敏感密钥加密主密钥（留空即可，程序会自动在 ./data/.secret_key 生成并妥善保护）
+      - ENCRYPTION_KEY=
+      # [可选] 手机锁屏推送联系邮箱或 HTTPS 域名（留空默认 mailto:admin@example.com）
+      - VAPID_SUBJECT=
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./data:/data:rw
+      # [可选] 如需导入旧 TeslaMate 的 SQL 备份，取消下面注释并替换为你的备份目录（只读挂载）
+      # - /你的/teslamate/备份目录:/import:ro
+```
 
-1. 在 File Station 中创建目录，例如 `/volume1/docker/tesla-pulse`，并在其下建一个 `data` 子文件夹。
-2. 将本仓库的 `docker-compose.yml` 与 `.env.example`（重命名为 `.env`）放入该目录，修改 `.env` 中的密码、`JWT_SECRET` 以及 `PUID=1026`、`PGID=100`（可通过 SSH 执行 `id` 确认）。
-3. 打开 **Container Manager → 项目 → 新增**，路径选择刚创建的目录，系统会自动识别 `docker-compose.yml`，点击构建并启动即可。
+- **群晖 Synology（Container Manager）**：将上方 `PUID` / `PGID` 改为 `1026` / `100`（如不确定可 SSH 运行 `id` 查看），打开 **Container Manager → 项目 → 新增**，路径选建好的目录（如 `/volume1/docker/tesla-pulse`），来源选「创建 docker-compose.yml」，粘贴启动即可。
+- **飞牛 fnOS / 绿联 UGREEN**：打开 **Docker → Compose → 新增项目**，直接粘贴上述配置（`PUID`/`PGID` 默认 `1000`/`1000`），确认目录存在后启动即可。
+- 启动后在浏览器打开 `http://<你的NAS-IP>:8090`，使用你填写的 `AUTH_USERNAME` / `AUTH_PASSWORD` 登录。
 
-### 方式三：飞牛 fnOS
+### 方式二：命令行 CLI 部署（进阶，使用独立 `.env` 文件）
 
-1. 在文件管理中新建 `/docker/tesla-pulse/data` 目录。
-2. 打开 **Docker → Compose → 新增项目**，粘贴 `docker-compose.yml` 内容，并提前在同一目录上传已修改好的 `.env` 文件（`PUID`/`PGID` 一般保持 `1000:1000`）。
-3. 启动项目后访问 `http://<fnOS-IP>:8090`。
+```bash
+mkdir -p tesla-pulse/data && cd tesla-pulse
+curl -fsSL https://raw.githubusercontent.com/yangou003/tesla-pulse/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/yangou003/tesla-pulse/main/.env.example -o .env
+chmod 600 .env
+# 编辑 .env，务必修改 AUTH_PASSWORD 与 JWT_SECRET（可用 openssl rand -hex 32 生成），按需调整 PUID/PGID
+docker compose up -d
+```
 
 ---
 
 ## 首次使用与安全建议
 
 1. **配置地图（可选）**：进入「采集与设置 → 凭证、密钥与账号安全」，可填入高德地图 JS API Key + 安全密钥（国内推荐）、Web 服务逆地理 Key，或 Mapbox Token；不配置时也会自动降级到 Leaflet 底图。
-2. **导入 TeslaMate 历史数据（可选）**：进入「采集与设置 → SQLite 数据中心」，上传或填入挂载目录内的 `.sql.gz` 备份路径即可流式导入（不会修改你的原 TeslaMate 数据）。
-3. **开启实时采集**：`COLLECTOR_DEFAULT_ENABLED` 默认设为 `false`。确认一切就绪后，使用开源工具获取 Tesla `Refresh Token`，在「采集与设置」中填入（加密存储于本地 SQLite）并手动开启采集开关。
-4. **外网访问与手机推送**：若需在手机上使用 PWA 主屏幕全屏与 Web Push 锁屏推送，请通过反向代理（如 Lucky、Nginx Proxy Manager、Caddy）为其配置 **HTTPS 域名证书**。
-5. **自动安全热备份**：系统默认每天 `01:30`（北京时间）执行一次 SQLite Online Backup API 热备并经 `PRAGMA quick_check` 校验，仅自动清理旧的 `auto_tesla_pulse_*.db` 快照（默认保留 2 份），手动快照永久保留。你可以配合 NAS 在 `02:00` 之后同步 `data/backups/` 目录实现多份容灾。
+2. **导入 TeslaMate 历史数据（可选）**：进入「采集与设置 → SQLite 数据中心」，上传或填入挂载目录内的 `.sql.gz` 备份路径即可流式导入（不会修改原 TeslaMate 数据）。
+3. **开启实时采集**：首次启动默认关闭采集。确认一切就绪（且旧 TeslaMate 已停用）后，在「采集与设置」中填入 Tesla `Refresh Token`（会使用行业标准 **对称加密算法** 加密后保存在本地 SQLite 中）并手动打开采集开关。
+4. **外网访问与手机锁屏推送**：若需在手机上使用主屏幕全屏（PWA）与锁屏推送通知，请通过反向代理（如 Lucky、Nginx Proxy Manager、Caddy）为站点配置 **HTTPS 域名证书**。
+5. **自动安全热备份**：系统默认每天 `01:30`（北京时间）自动执行一次在线热备份并校验文件完整性，仅自动轮换清理旧的 `auto_tesla_pulse_*.db` 自动快照（默认保留 2 份），手动快照永久保留。建议配合 NAS 在 `02:00` 之后同步 `data/backups/` 目录实现多份容灾。
+
+---
+
+## 常见问题（FAQ）与无损升级
+
+### 1. 从 TeslaMate 迁移时，可以两个同时开着采集吗？
+**绝对不建议双开采集。** 两个程序同时轮询同一辆车，不仅会导致双倍请求触发特斯拉接口限流或争抢 Token，还可能让车辆反复无法进入深度休眠、造成额外停放掉电。  
+正确步骤：**① 先在 Tesla Pulse 中关闭采集并完成历史 `.sql.gz` 导入与核对 → ② 停止旧 TeslaMate 容器 → ③ 再在 Tesla Pulse 中填入 Token 并开启采集。**
+
+### 2. 如何安全获取 Tesla `Refresh Token`？
+请务必使用**开源、可信、纯本地运行**的工具获取（例如 **Auth App for Tesla** 或命令行工具 **tesla_auth**），获取后直接粘贴到你本地 NAS 的「采集与设置」页面。  
+> ⚠️ **安全警示**：切勿在任何不明来源的第三方网站输入你的特斯拉账号密码或手机验证码。
+
+### 3. 以后发布新版本，如何无损升级？
+所有业务数据、设置与加密密钥都保存在 `./data` 挂载目录中，升级容器镜像不会丢失任何数据：
+- **命令行方式**：
+  ```bash
+  cd tesla-pulse
+  docker compose pull && docker compose up -d
+  ```
+- **群晖 / 飞牛等可视化方式**：在项目的 Compose 管理界面先点击「**更新镜像 / 清理并重建**」（或停止项目 → 在镜像列表更新 `tesla-pulse:latest` → 重新启动项目）。
+- 建议在大版本升级前，先在「采集与设置 → SQLite 数据中心」点一次手动安全热备份。
+
+### 4. 备份数据库有什么防坑提示？
+**切勿直接去 NAS 文件管理器里裸拷贝正在运行的 `data/tesla_pulse.db`！** 运行中的数据库启用了高速写入模式（WAL），直接复制主文件很可能漏掉尚未合入的日志，导致恢复时数据库损坏。  
+正确做法：只备份 **`data/backups/`** 目录下由程序自动生成（或你手动点击生成）的静态快照文件（如 `auto_tesla_pulse_*.db`），它们均已通过完整性校验，随时可直接恢复。
 
 ---
 
@@ -88,13 +185,13 @@
 | `APP_PORT` | 否 | `8090` | Web 服务监听端口 |
 | `DB_PATH` | 否 | `/data/tesla_pulse.db` | 容器内 SQLite 数据库路径 |
 | `TIMEZONE` | 否 | `Asia/Shanghai` | 默认时区 |
-| `PUID` / `PGID` | 否 | `1000` / `1000` | 宿主机文件权限映射 UID/GID |
+| `PUID` / `PGID` | 否 | `1000` / `1000` | 宿主机文件权限映射 UID/GID（群晖常见 `1026:100`） |
 | `AUTH_USERNAME` | **是** | `admin` | 初始管理员用户名 |
 | `AUTH_PASSWORD` | **是** | 空 | 初始管理员密码（务必改为强密码） |
-| `JWT_SECRET` | **是** | 空 | JWT 签名密钥（建议 32 位以上随机字符串） |
-| `ENCRYPTION_KEY` | 否 | 空 | Fernet 加密密钥（留空自动生成 `/data/.secret_key`） |
+| `JWT_SECRET` | **是** | 空 | JWT 登录签名密钥（建议 32 位以上随机字符串） |
+| `ENCRYPTION_KEY` | 否 | 空 | 本地凭证加密主密钥（留空自动生成 `/data/.secret_key`） |
 | `COLLECTOR_DEFAULT_ENABLED` | 否 | `false` | 首次启动是否默认开启采集 |
-| `VAPID_SUBJECT` | 否 | 空 | Web Push 联系邮箱或 HTTPS 域名 |
+| `VAPID_SUBJECT` | 否 | 空 | 手机推送通知所需的联系邮箱或 HTTPS 域名 |
 
 ---
 
@@ -110,7 +207,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 
 ## 隐私与免责声明
 
-- **100% 本地自部署与隐私承诺**：本项目不包含任何遥测上报、分析统计或中转服务器。你的 Tesla Token、地图 API Key、VAPID 推送密钥及全部车辆历史轨迹与账单数据，**仅保存在你自己 NAS 的本地目录（`./data`）中**，绝不经过本项目作者或任何第三方服务器。
+- **100% 本地自部署与隐私承诺**：本项目不包含任何遥测上报、分析统计或中转服务器。你的 Tesla Token、地图 API Key、推送密钥及全部车辆历史轨迹与账单数据，**仅保存在你自己 NAS 的本地目录（`./data`）中**，绝不经过本项目作者或任何第三方服务器。
 - **非官方开源声明**：Tesla Pulse 为独立开源爱好者项目，**与 Tesla, Inc. 及其关联公司无任何隶属、授权或背书关系**。使用 Tesla API 存在接口变更或频率限制风险，请合理控制配置并自行评估使用风险。
 
 ---
