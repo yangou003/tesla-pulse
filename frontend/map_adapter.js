@@ -353,14 +353,13 @@ class UnifiedMapInstance {
     if (this.tileLayer) {
       this.map.removeLayer(this.tileLayer);
     }
-    const url =
-      theme === 'dark'
-        ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-        : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
-    this.tileLayer = window.L.tileLayer(url, {
-      maxZoom: 19,
-      subdomains: 'abcd',
-    }).addTo(this.map);
+    this.tileLayer = window.L.tileLayer(
+      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      }
+    ).addTo(this.map);
   }
 
   setTheme(theme) {
