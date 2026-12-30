@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import tempfile
 import unittest
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -134,6 +136,80 @@ class TestOverviewV20261229g(unittest.TestCase):
         self.assertEqual(res["charge_energy_added_kwh"], 18.4)
         self.assertEqual(res["charge_limit_soc"], 100)
         self.assertEqual(res["time_to_full_charge_min"], 45)
+
+    def test_charging_live_merge_raw_archive_isolation_and_indexed_plans(self) -> None:
+        self.conn.execute(
+            "INSERT INTO states (id, car_id, state, start_date, end_date) VALUES (1, 1, 'charging', '2026-12-30 10:43:28', NULL)"
+        )
+        self.conn.execute(
+            """
+            INSERT INTO charging_processes (id, car_id, start_date, end_date, charge_energy_added)
+            VALUES (219, 1, '2026-12-30 10:43:28', NULL, NULL)
+            """
+        )
+        # Pre-plug-in position at 10:42:11 (SOC 30%, usable 29%, rated 119.1, outside_temp 2.5, ttf=0.0)
+        self.conn.execute(
+            """
+            INSERT INTO positions (id, car_id, date, odometer, battery_level, usable_battery_level,
+                rated_battery_range_km, ideal_battery_range_km, outside_temp, charge_limit_soc, time_to_full_charge)
+            VALUES (1, 1, '2026-12-30 10:42:11', 71499.7, 30, 29, 119.1, 119.1, 2.5, 90, 0.0)
+            """
+        )
+        # Live charge sample at 11:05:12 (SOC 46%, rated 184.0; ideal_battery_range_km & outside_temp NULL -> preserve!)
+        self.conn.execute(
+            """
+            INSERT INTO charges (id, charging_process_id, date, charger_power, charge_energy_added,
+                battery_level, usable_battery_level, rated_battery_range_km, ideal_battery_range_km, outside_temp, battery_heater_on)
+            VALUES (100, 219, '2026-12-30 11:05:12', 53, 9.58, 46, 46, 184.0, NULL, NULL, 1)
+            """
+        )
+        stale_blob = zlib.compress(json.dumps({"charge_state": {"charge_limit_soc": 80, "time_to_full_charge": 3.5}}).encode())
+        other_car_blob = zlib.compress(json.dumps({"charge_state": {"charge_limit_soc": 70, "time_to_full_charge": 4.0}}).encode())
+        cur_blob = zlib.compress(json.dumps({"charge_state": {"charge_limit_soc": 100, "time_to_full_charge": 0.92}}).encode())
+        self.conn.executemany(
+            """
+            INSERT INTO telemetry_raw_archives
+                (car_id, date, trigger_reason, payload_sha256, raw_bytes, compressed_bytes, payload_zlib)
+            VALUES (?, ?, 'field_diff', 'sha', 100, 50, ?)
+            """,
+            [
+                (1, "2026-12-30 09:00:00", stale_blob),
+                (2, "2026-12-30 11:06:00", other_car_blob),
+                (1, "2026-12-30 11:05:58", cur_blob),
+            ],
+        )
+        self.conn.commit()
+
+        now = datetime(2026, 12, 30, 11, 6, 0, tzinfo=timezone.utc)
+        res = analytics.get_overview(self.conn, car_id=1, timezone="Asia/Shanghai", now_utc=now)
+        st = res["latest_status"]
+        self.assertEqual(st["battery_level"], 46)
+        self.assertEqual(st["usable_battery_level"], 46)
+        self.assertEqual(st["rated_battery_range_km"], 184.0)
+        self.assertEqual(st["ideal_battery_range_km"], 119.1)
+        self.assertEqual(st["outside_temp"], 2.5)
+        self.assertTrue(st["battery_heater_on"])
+        self.assertEqual(st["date"], "2026-12-30 11:05:12")
+        self.assertEqual(res["charger_power_kw"], 53.0)
+        self.assertEqual(res["charge_energy_added_kwh"], 9.58)
+        self.assertEqual(res["charge_limit_soc"], 100)
+        self.assertEqual(res["time_to_full_charge_min"], 55)
+
+        for sql, params, expected_idx in (
+            (
+                "SELECT date, payload_zlib FROM telemetry_raw_archives WHERE car_id = ? AND date >= ? ORDER BY date DESC LIMIT 1",
+                (1, "2026-12-30 10:43:28"),
+                "idx_raw_archives_car_date",
+            ),
+            (
+                "SELECT time_to_full_charge FROM positions WHERE car_id = ? AND date >= ? AND time_to_full_charge IS NOT NULL AND time_to_full_charge > 0 ORDER BY date DESC LIMIT 1",
+                (1, "2026-12-29 10:42:11"),
+                "idx_positions_car_date",
+            ),
+        ):
+            plan = " ".join(r["detail"] for r in self.conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall())
+            self.assertIn(expected_idx, plan)
+            self.assertNotIn("SCAN", plan)
 
     def test_driving_state_metrics(self) -> None:
         self.conn.execute(

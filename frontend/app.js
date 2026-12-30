@@ -2,7 +2,7 @@
  * Tesla Pulse — Main Frontend Application (ES6 Modular, Zero-Build)
  */
 
-import { MapAdapter } from '/static/map_adapter.js?v=20261229g';
+import { MapAdapter } from '/static/map_adapter.js?v=20261230a';
 import {
   SEMANTIC_COLORS,
   disposeChart,
@@ -24,7 +24,7 @@ import {
   renderTempEfficiencyChart,
   renderTpmsHistoryChart,
   resizeAllCharts,
-} from '/static/charts.js?v=20261229g';
+} from '/static/charts.js?v=20261230a';
 
 // ---------------------------------------------------------------------------
 // State & Utilities
@@ -8739,7 +8739,7 @@ const GUIDE_SECTIONS = [
     id: 'changelog',
     title: '⑫ 版本演进与关于',
     short: '⑫ 版本与关于',
-    badge: 'v20261229g',
+    badge: 'v20261230a',
     html: `
       <div class="guide-about-card">
         <div class="guide-about-top">
@@ -8751,7 +8751,7 @@ const GUIDE_SECTIONS = [
           <div>
             <div class="guide-about-brand-line">
               <span class="guide-about-brand">Tesla Pulse</span>
-              <span class="guide-cl-ver">v20261229g</span>
+              <span class="guide-cl-ver">v20261230a</span>
             </div>
             <div class="guide-about-sub">由 Ou × Gemini × Antigravity 合力完成</div>
           </div>
@@ -8766,6 +8766,12 @@ const GUIDE_SECTIONS = [
       <h4>版本演进时间轴</h4>
       <div class="guide-changelog-tl">
         <div class="guide-cl-item is-latest">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20261230a</span><span class="guide-cl-date">2026-12-30</span><span class="guide-cl-cat is-fix">核心修复</span></div>
+          <div class="guide-cl-title">根治充电态首页全表扫描卡顿 + 实时刷新充电电量与剩余时间</div>
+          <p class="guide-cl-desc">修复车辆充电期间 /api/overview 无界回扫千万行 positions 表导致的 18 秒级阻塞：改为走 idx_raw_archives_car_date 索引读取当前充电会话的剩余充满时间与目标电量，并同步合并 charges 最新采样帧（逐字段判空防覆盖）实时刷新首页 SOC、表显续航与时间戳；同时为温度/胎压/GPS 回退查询补齐 30 天有界窗口，叠加手机端地图隔离层叠上下文修复与免 Key OpenStreetMap 兜底底图。</p>
+        </div>
+        <div class="guide-cl-item">
           <span class="guide-cl-dot"></span>
           <div class="guide-cl-head"><span class="guide-cl-ver">v20261229g</span><span class="guide-cl-date">2026-12-29</span><span class="guide-cl-cat is-feat">体验升级</span></div>
           <div class="guide-cl-title">首页 4 格核心驾驶舱重构 + 行程筛选栏彻底去冲突重写</div>
@@ -8929,14 +8935,14 @@ const GUIDE_SECTIONS = [
         </div>
       </div>
     `,
-    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20261229g\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
+    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20261230a\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
   },
 ];
 
 function formatGuideMarkdown() {
   return [
     '# Tesla Pulse 使用说明手册',
-    '> 版本：v20261229g ｜ 由 Ou × Gemini × Antigravity 合力完成',
+    '> 版本：v20261230a ｜ 由 Ou × Gemini × Antigravity 合力完成',
     '',
     ...GUIDE_SECTIONS.map((s) => `${s.md}\n`),
   ].join('\n');
@@ -8969,7 +8975,7 @@ function openUserGuideModal(initialSectionId = null) {
       <div class="guide-content" id="guide-content">${bodyHtml}</div>
     </div>
     <div class="guide-footer">
-      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20261229g 同步</span>
+      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20261230a 同步</span>
       <div class="briefing-footer-actions">
         <button type="button" id="guide-copy-md-btn" class="btn btn-primary btn-sm">一键复制 Markdown 手册</button>
         <button type="button" id="guide-close-btn" class="btn btn-secondary btn-sm">关闭</button>
@@ -8977,7 +8983,7 @@ function openUserGuideModal(initialSectionId = null) {
     </div>
   `;
 
-  openModal('Tesla Pulse 产品使用手册', '版本 v20261229g · 零基础车主完整图文指南', html);
+  openModal('Tesla Pulse 产品使用手册', '版本 v20261230a · 零基础车主完整图文指南', html);
   const box = document.getElementById('modal-box');
   if (box) box.classList.add('modal-guide');
 
@@ -10598,7 +10604,7 @@ async function loadSettingsView() {
       </div>
 
       <footer class="settings-credits-footer">
-        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20261229g</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
+        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20261230a</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
         <button type="button" id="settings-open-changelog-btn" class="settings-credits-link">查看版本更新明细 ↗</button>
       </footer>
     `;
@@ -11661,7 +11667,7 @@ async function bootstrap() {
   applyTheme(STATE.themeMode);
   applySidebarCollapsed(STATE.sidebarCollapsed);
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js?v=20261229g', { scope: '/' }).catch(() => {});
+    navigator.serviceWorker.register('/sw.js?v=20261230a', { scope: '/' }).catch(() => {});
     navigator.serviceWorker.addEventListener('message', (event) => {
       const msg = event.data;
       if (!msg || msg.type !== 'NAVIGATE_VIEW' || !msg.url) return;

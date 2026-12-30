@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -749,6 +750,19 @@ def get_overview(
         (car_id,),
     ).fetchone()
 
+    latest_pos_date = pos_row["date"] if pos_row else None
+    latest_pos_dt = _parse_utc(latest_pos_date) if latest_pos_date else None
+    pos_cutoff_30d = (
+        (latest_pos_dt - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        if latest_pos_dt is not None
+        else "1970-01-01 00:00:00"
+    )
+    pos_cutoff_24h = (
+        (latest_pos_dt - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        if latest_pos_dt is not None
+        else "1970-01-01 00:00:00"
+    )
+
     eff_lat = pos_row["latitude"] if pos_row else None
     eff_lng = pos_row["longitude"] if pos_row else None
     if eff_lat is None or eff_lng is None:
@@ -756,11 +770,11 @@ def get_overview(
             """
             SELECT latitude, longitude
             FROM positions
-            WHERE car_id = ? AND latitude IS NOT NULL AND longitude IS NOT NULL
+            WHERE car_id = ? AND date >= ? AND latitude IS NOT NULL AND longitude IS NOT NULL
             ORDER BY date DESC
             LIMIT 1
             """,
-            (car_id,),
+            (car_id, pos_cutoff_30d),
         ).fetchone()
         if gps_row is not None:
             eff_lat = gps_row["latitude"]
@@ -835,9 +849,7 @@ def get_overview(
             est_range_km = round((rem_kwh * 1000.0) / recent_wh_per_km, 1)
             est_range_source = "estimated"
 
-    # Indexed lookback fallback for TPMS / outside_temp / inside_temp when latest row is a Streaming frame (NULL)
-    latest_pos_date = pos_row["date"] if pos_row else None
-
+    # Bounded 30-day indexed lookback fallback for TPMS / outside_temp / inside_temp when latest row is a Streaming frame (NULL)
     def _fallback_pos_scalar(col: str) -> tuple[Any, str | None, bool]:
         cur_val = pos_row[col] if pos_row else None
         if cur_val is not None:
@@ -846,11 +858,11 @@ def get_overview(
             f"""
             SELECT date, {col} AS val
             FROM positions
-            WHERE car_id = ? AND {col} IS NOT NULL
+            WHERE car_id = ? AND date >= ? AND {col} IS NOT NULL
             ORDER BY date DESC
             LIMIT 1
             """,
-            (car_id,),
+            (car_id, pos_cutoff_30d),
         ).fetchone()
         if fb is not None and fb["val"] is not None:
             return fb["val"], fb["date"], True
@@ -870,13 +882,13 @@ def get_overview(
             """
             SELECT date, tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr
             FROM positions
-            WHERE car_id = ?
+            WHERE car_id = ? AND date >= ?
               AND (tpms_pressure_fl IS NOT NULL OR tpms_pressure_fr IS NOT NULL
                    OR tpms_pressure_rl IS NOT NULL OR tpms_pressure_rr IS NOT NULL)
             ORDER BY date DESC
             LIMIT 1
             """,
-            (car_id,),
+            (car_id, pos_cutoff_30d),
         ).fetchone()
         if fb_tpms is not None:
             if tpms_fl is None and fb_tpms["tpms_pressure_fl"] is not None:
@@ -1113,10 +1125,18 @@ def get_overview(
             """,
             (car_id,),
         ).fetchone()
+        chg_session_start = (
+            (open_chg["start_date"] if (open_chg is not None and open_chg["start_date"]) else None)
+            or (state_row["start_date"] if (state_row is not None and state_row["start_date"]) else None)
+            or pos_cutoff_24h
+        )
         if open_chg is not None:
             latest_chg_pt = conn.execute(
                 """
-                SELECT charger_power, charge_energy_added
+                SELECT date, charger_power, charge_energy_added,
+                       battery_level, usable_battery_level,
+                       rated_battery_range_km, ideal_battery_range_km,
+                       outside_temp, battery_heater_on
                 FROM charges
                 WHERE charging_process_id = ?
                 ORDER BY date DESC
@@ -1130,40 +1150,92 @@ def get_overview(
                 ea = latest_chg_pt["charge_energy_added"]
                 if ea is not None:
                     charge_energy_added_kwh = round(float(ea), 2)
+                # Refresh latest_status with live charging sample when newer than latest positions row
+                chg_pt_date = latest_chg_pt["date"]
+                if chg_pt_date and (latest_pos_date is None or str(chg_pt_date) >= str(latest_pos_date)):
+                    latest_status["date"] = chg_pt_date
+                    latest_status["date_local"] = _to_local_iso(chg_pt_date, timezone)
+                    if latest_chg_pt["battery_level"] is not None:
+                        latest_status["battery_level"] = int(latest_chg_pt["battery_level"])
+                        cur_bat = latest_status["battery_level"]
+                    if latest_chg_pt["usable_battery_level"] is not None:
+                        latest_status["usable_battery_level"] = int(latest_chg_pt["usable_battery_level"])
+                        cur_usable = latest_status["usable_battery_level"]
+                    if latest_chg_pt["rated_battery_range_km"] is not None:
+                        latest_status["rated_battery_range_km"] = round(float(latest_chg_pt["rated_battery_range_km"]), 1)
+                    if latest_chg_pt["ideal_battery_range_km"] is not None:
+                        latest_status["ideal_battery_range_km"] = round(float(latest_chg_pt["ideal_battery_range_km"]), 1)
+                    if latest_chg_pt["outside_temp"] is not None:
+                        latest_status["outside_temp"] = latest_chg_pt["outside_temp"]
+                        latest_status["outside_temp_updated_at"] = chg_pt_date
+                        latest_status["outside_temp_updated_at_local"] = _to_local_iso(chg_pt_date, timezone)
+                        latest_status["outside_temp_is_fallback"] = False
+                        latest_status["temp_updated_at"] = chg_pt_date
+                        latest_status["temp_updated_at_local"] = _to_local_iso(chg_pt_date, timezone)
+                        latest_status["temp_is_fallback"] = False
+                    if latest_chg_pt["battery_heater_on"] is not None:
+                        latest_status["battery_heater_on"] = bool(latest_chg_pt["battery_heater_on"])
             if charge_energy_added_kwh is None and open_chg["charge_energy_added"] is not None:
                 charge_energy_added_kwh = round(float(open_chg["charge_energy_added"]), 2)
         if charger_power_kw is None and pos_row is not None and pos_row["power"] is not None and float(pos_row["power"]) < 0:
             charger_power_kw = round(abs(float(pos_row["power"])), 1)
+        # Prefer indexed telemetry_raw_archives scoped to (car_id, current charging session) -> O(log N)
         try:
-            lim_row = conn.execute(
+            raw_chg = conn.execute(
                 """
-                SELECT charge_limit_soc
-                FROM positions
-                WHERE car_id = ? AND charge_limit_soc IS NOT NULL
+                SELECT date, payload_zlib
+                FROM telemetry_raw_archives
+                WHERE car_id = ? AND date >= ?
                 ORDER BY date DESC
                 LIMIT 1
                 """,
-                (car_id,),
+                (car_id, chg_session_start),
             ).fetchone()
-            if lim_row is not None and lim_row["charge_limit_soc"] is not None:
-                charge_limit_soc = int(lim_row["charge_limit_soc"])
-        except sqlite3.OperationalError:
+            if raw_chg is not None and raw_chg["payload_zlib"]:
+                payload = json.loads(zlib.decompress(raw_chg["payload_zlib"]).decode("utf-8"))
+                cs = payload.get("charge_state") if isinstance(payload, dict) else None
+                if isinstance(cs, dict):
+                    raw_lim = cs.get("charge_limit_soc")
+                    if raw_lim is not None:
+                        charge_limit_soc = int(raw_lim)
+                    raw_ttf = cs.get("time_to_full_charge")
+                    if raw_ttf is not None and float(raw_ttf) > 0:
+                        time_to_full_charge_min = max(0, int(round(float(raw_ttf) * 60.0)))
+        except Exception:
             pass
-        try:
-            ttf_row = conn.execute(
-                """
-                SELECT time_to_full_charge
-                FROM positions
-                WHERE car_id = ? AND time_to_full_charge IS NOT NULL AND time_to_full_charge > 0
-                ORDER BY date DESC
-                LIMIT 1
-                """,
-                (car_id,),
-            ).fetchone()
-            if ttf_row is not None and ttf_row["time_to_full_charge"] is not None:
-                time_to_full_charge_min = max(0, int(round(float(ttf_row["time_to_full_charge"]) * 60.0)))
-        except sqlite3.OperationalError:
-            pass
+        # Bounded 24h fallback on positions (strictly indexed via idx_positions_car_date, never full-table scan)
+        if charge_limit_soc is None:
+            try:
+                lim_row = conn.execute(
+                    """
+                    SELECT charge_limit_soc
+                    FROM positions
+                    WHERE car_id = ? AND date >= ? AND charge_limit_soc IS NOT NULL
+                    ORDER BY date DESC
+                    LIMIT 1
+                    """,
+                    (car_id, pos_cutoff_24h),
+                ).fetchone()
+                if lim_row is not None and lim_row["charge_limit_soc"] is not None:
+                    charge_limit_soc = int(lim_row["charge_limit_soc"])
+            except sqlite3.OperationalError:
+                pass
+        if time_to_full_charge_min is None:
+            try:
+                ttf_row = conn.execute(
+                    """
+                    SELECT time_to_full_charge
+                    FROM positions
+                    WHERE car_id = ? AND date >= ? AND time_to_full_charge IS NOT NULL AND time_to_full_charge > 0
+                    ORDER BY date DESC
+                    LIMIT 1
+                    """,
+                    (car_id, pos_cutoff_24h),
+                ).fetchone()
+                if ttf_row is not None and ttf_row["time_to_full_charge"] is not None:
+                    time_to_full_charge_min = max(0, int(round(float(ttf_row["time_to_full_charge"]) * 60.0)))
+            except sqlite3.OperationalError:
+                pass
     elif cur_state == "driving":
         speed_kmh = round(float(pos_row["speed"] or 0.0), 0) if pos_row else 0.0
         open_drv = conn.execute(
