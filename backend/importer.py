@@ -467,6 +467,21 @@ def import_teslamate_dump(
             agg = rebuild_aggregates(conn, car_id=cid)
             agg_totals["heatmap_cells"] = agg["heatmap_cells"]
             agg_totals["daily_metrics"] += agg["daily_metrics"]
+        try:
+            from backend.analytics import _clear_analytics_caches
+            from backend.energy_precompute import backfill_car_batch
+
+            energy_done = 0
+            for cid in car_ids:
+                while True:
+                    n = backfill_car_batch(conn, conn, cid, batch_size=50)
+                    if n <= 0:
+                        break
+                    energy_done += n
+            agg_totals["drive_energy_stats"] = energy_done
+            _clear_analytics_caches()
+        except Exception:
+            pass
     finally:
         conn.close()
 

@@ -2,7 +2,7 @@
  * Tesla Pulse — Main Frontend Application (ES6 Modular, Zero-Build)
  */
 
-import { MapAdapter } from '/static/map_adapter.js?v=20261231a';
+import { MapAdapter } from '/static/map_adapter.js?v=20261231e';
 import {
   SEMANTIC_COLORS,
   disposeChart,
@@ -24,7 +24,7 @@ import {
   renderTempEfficiencyChart,
   renderTpmsHistoryChart,
   resizeAllCharts,
-} from '/static/charts.js?v=20261231a';
+} from '/static/charts.js?v=20261231e';
 
 // ---------------------------------------------------------------------------
 // State & Utilities
@@ -44,6 +44,10 @@ const STATE = {
   tpmsDays: 90,
   drivesSection: 'records',
   drivesTab: 'list',
+  driveAuditDays: 30,
+  driveAuditOpen: false,
+  driveAuditShowDismissed: false,
+  userRole: 'viewer',
   drivesHideShort: true,
   drivesPage: 1,
   lastDrivesRes: null,
@@ -379,9 +383,14 @@ function toast(message, type = 'info', duration = 3400) {
 // ---------------------------------------------------------------------------
 
 async function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (typeof options.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   const fetchOpts = {
     credentials: 'same-origin',
     ...options,
+    headers,
   };
   const resp = await fetch(url, fetchOpts);
   if (resp.status === 401) {
@@ -393,7 +402,19 @@ async function apiFetch(url, options = {}) {
   const contentType = resp.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await resp.json() : await resp.text();
   if (!resp.ok) {
-    const detail = typeof data === 'object' && data !== null ? data.detail || data.message : String(data);
+    let detail = '';
+    if (typeof data === 'object' && data !== null) {
+      if (Array.isArray(data.detail)) {
+        detail = data.detail
+          .map((d) => (d && typeof d === 'object' ? d.msg || JSON.stringify(d) : String(d)))
+          .filter(Boolean)
+          .join('；');
+      } else {
+        detail = data.detail || data.message || '';
+      }
+    } else {
+      detail = String(data || '');
+    }
     const err = new Error(detail || `请求失败 (${resp.status})`);
     err.status = resp.status;
     throw err;
@@ -1257,6 +1278,372 @@ function getLocalDateKey(offsetDays = 0) {
   return `${y}-${m}-${d}`;
 }
 
+// ---------------------------------------------------------------------------
+// Drive Odometer Audit (行程里程审计)
+// ---------------------------------------------------------------------------
+
+const _AUDIT_RANGES = [
+  { days: 30, label: '近 30 天' },
+  { days: 90, label: '近 90 天' },
+  { days: 365, label: '近 1 年' },
+  { days: 0, label: '全部' },
+];
+
+function fmtDurationHuman(seconds) {
+  if (seconds == null || !Number.isFinite(Number(seconds))) return '--';
+  const total = Math.max(0, Math.round(Number(seconds)));
+  if (total < 60) return `${total} 秒`;
+  if (total < 3600) {
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return secs === 0 ? `${mins} 分钟` : `${mins} 分 ${secs} 秒`;
+  }
+  const totalMins = Math.floor(total / 60);
+  if (totalMins < 1440) {
+    const hrs = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return mins === 0 ? `${hrs} 小时` : `${hrs} 小时 ${mins} 分钟`;
+  }
+  const days = Math.floor(totalMins / 1440);
+  const remMins = totalMins % 1440;
+  const hrs = Math.floor(remMins / 60);
+  const mins = remMins % 60;
+  const parts = [`${days} 天`];
+  if (hrs > 0) parts.push(`${hrs} 小时`);
+  if (mins > 0) parts.push(`${mins} 分钟`);
+  return parts.join(' ');
+}
+
+function renderDriveAuditBadgeHtml(item, opts = {}) {
+  if (!item) return '';
+  if (!item.audit_flagged) {
+    if (opts.modal && item.audit_dismissed) {
+      return '<div class="drive-badge-row is-modal"><span class="drive-status-badge is-odo-audit-dismissed" title="该里程差异已标记为已知并归档">里程差异已归档</span></div>';
+    }
+    return '';
+  }
+  const det = item.audit_detail || {};
+  const parts = [];
+  const tips = [];
+  const fmtKm = (v) => (v == null ? '--' : fmtNum(v, 2));
+  if (item.has_gap_before) {
+    parts.push(`前序漏计 +${fmtNum(item.gap_before_km, 2)} km`);
+    const gapHint = det.gap_seconds != null ? `（间隔 ${fmtDurationHuman(det.gap_seconds)}）` : '';
+    tips.push(`上一程终点表显 ${fmtKm(det.prev_end_km)} km → 本程起点表显 ${fmtKm(det.start_km)} km${gapHint}`);
+  }
+  if (item.has_odo_diff) {
+    const diff = Number(item.odo_diff_km || 0);
+    parts.push(diff >= 0 ? `表显多增 +${fmtNum(diff, 2)} km` : `记录偏多 ${fmtNum(diff, 2)} km`);
+    tips.push(`本程起止表显 ${fmtKm(det.start_km)} → ${fmtKm(det.end_km)} km（增量 ${fmtKm(det.odo_delta_km)} km），行程记录 ${fmtKm(det.recorded_km)} km`);
+  }
+  if (!parts.length) return '';
+  const extraCls = opts.modal ? ' is-modal' : '';
+  return `<div class="drive-badge-row${extraCls}">${parts
+    .map((p) => `<span class="drive-status-badge is-odo-audit" title="${escapeHtml(tips.join('；'))}">${escapeHtml(p)}</span>`)
+    .join('')}</div>`;
+}
+
+function _buildAuditIssueRowHtml(it, { isAdmin, isDismissed }) {
+  const lines = [];
+  if (it.has_odo_diff) {
+    const diff = Number(it.odo_diff_km || 0);
+    lines.push(`记录 ${fmtNum(it.recorded_km, 1)} km / 表显增量 +${fmtNum(it.odo_delta_km, 1)} km / 缺口 ${diff >= 0 ? '+' : ''}${fmtNum(diff, 1)} km`);
+  }
+  if (it.has_gap_before) {
+    const gapSecStr = it.gap_seconds != null ? ` · 间隔 ${fmtDurationHuman(it.gap_seconds)}` : '';
+    lines.push(`前序漏计 +${fmtNum(it.gap_before_km, 2)} km（上一程终点 ${fmtNum(it.prev_end_km, 1)} → 本程起点 ${fmtNum(it.start_km, 1)}${gapSecStr}）`);
+  }
+  const tags = (it.causes || []).map((c) => `<span class="drive-audit-tag${isDismissed ? ' is-muted' : ''}">${escapeHtml(c)}</span>`).join('');
+  const btns = [];
+  if (isAdmin) {
+    if (!isDismissed && it.can_merge && it.prev_drive_id) {
+      btns.push(
+        `<button type="button" class="btn btn-primary btn-xs drive-audit-merge-btn" data-prev-id="${it.prev_drive_id}" data-next-id="${it.drive_id}">合并两段行程</button>`
+      );
+    }
+    if (!isDismissed) {
+      btns.push(
+        `<button type="button" class="btn btn-ghost btn-xs drive-audit-dismiss-btn" data-issue-key="${escapeHtml(it.issue_key || '')}" data-issue-type="${escapeHtml(it.issue_type || 'gap_before')}" data-drive-id="${it.drive_id}" data-prev-id="${it.prev_drive_id ?? ''}">已知/归档</button>`
+      );
+    } else {
+      btns.push(
+        `<button type="button" class="btn btn-ghost btn-xs drive-audit-restore-btn" data-issue-key="${escapeHtml(it.issue_key || '')}">恢复</button>`
+      );
+    }
+  }
+  btns.push(`<button type="button" class="btn btn-ghost btn-xs drive-audit-view-btn" data-view-drive-id="${it.drive_id}">查看 ↗</button>`);
+  return `<tr class="${isDismissed ? 'drive-audit-row-dismissed' : ''}">
+    <td class="drive-audit-time">${escapeHtml((it.start_date_local || '').slice(5, 16))}</td>
+    <td>${lines.map((l) => `<div>${escapeHtml(l)}</div>`).join('')}</td>
+    <td>${tags}${isDismissed ? '<span class="drive-audit-tag is-archived">已归档</span>' : ''}</td>
+    <td class="drive-audit-actions-cell"><div class="drive-audit-actions">${btns.join('')}</div></td>
+  </tr>`;
+}
+
+function renderDriveAuditBar(res) {
+  const s = res.summary || {};
+  const days = Number(res.days ?? STATE.driveAuditDays);
+  const rangeLabel = (_AUDIT_RANGES.find((r) => r.days === days) || _AUDIT_RANGES[0]).label;
+  const isAdmin = STATE.userRole === 'admin';
+  const seg = `<div class="segmented drive-audit-seg" role="tablist" aria-label="里程审计时间范围">${_AUDIT_RANGES.map(
+    (r) => `<button type="button" data-audit-days="${r.days}" class="${r.days === days ? 'active' : ''}">${r.label}</button>`
+  ).join('')}</div>`;
+  const isWarn = s.status === 'warn';
+  const dismissedCount = Number(s.dismissed_count || 0);
+  const dismissedIssues = res.dismissed_issues || [];
+  const tailObj = res.tail && res.tail.flagged ? res.tail : null;
+  const tailActive = tailObj && !tailObj.dismissed ? tailObj : null;
+  const tailDismissed = tailObj && tailObj.dismissed ? tailObj : null;
+
+  const buildDismissedSectionHtml = () => {
+    if (dismissedCount <= 0) return '';
+    const dRows = dismissedIssues.map((it) => _buildAuditIssueRowHtml(it, { isAdmin, isDismissed: true })).join('');
+    const dTail = tailDismissed
+      ? `<div class="drive-audit-tail is-dismissed">
+          <span>[已归档] 末段未记录里程 <strong>+${fmtNum(tailDismissed.tail_unrecorded_km, 2)} km</strong>（最新表显 ${fmtNum(tailDismissed.latest_odometer_km, 1)} km，最后一程终点 ${fmtNum(tailDismissed.last_end_km, 1)} km）</span>
+          ${isAdmin ? `<button type="button" class="btn btn-ghost btn-xs drive-audit-restore-btn" data-issue-key="${escapeHtml(tailDismissed.issue_key || '')}">恢复</button>` : ''}
+        </div>`
+      : '';
+    return `<div class="drive-audit-dismissed-section">
+      ${dTail}
+      ${dRows ? `<div class="table-wrap"><table class="data-table drive-audit-table"><thead><tr><th>发生时间</th><th>已归档里程口径</th><th>归因</th><th>操作</th></tr></thead><tbody>${dRows}</tbody></table></div>` : ''}
+    </div>`;
+  };
+
+  if (!isWarn) {
+    const showArch = Boolean(STATE.driveAuditShowDismissed && dismissedCount > 0);
+    const archNote = dismissedCount > 0 ? ` · 已归档 ${fmtSep(dismissedCount, 0)} 项` : ' · 0 处漏计缺口';
+    const archBtn =
+      dismissedCount > 0
+        ? `<button type="button" class="btn btn-ghost btn-sm drive-audit-toggle" id="drive-audit-dismissed-toggle">${showArch ? '收起已归档 ▴' : `已归档 (${fmtSep(dismissedCount, 0)}) ▾`}</button>`
+        : '';
+    return `<div class="drive-audit-bar is-ok">
+      <div class="drive-audit-head">
+        <span class="drive-audit-dot"></span>
+        <span class="drive-audit-text">${rangeLabel}里程审计正常${archNote}</span>
+        ${archBtn}
+        ${seg}
+      </div>
+      ${showArch ? `<div class="drive-audit-body">${buildDismissedSectionHtml()}</div>` : ''}
+    </div>`;
+  }
+
+  const open = Boolean(STATE.driveAuditOpen);
+  const items = res.active_issues || res.items || [];
+  const rowsHtml = items.map((it) => _buildAuditIssueRowHtml(it, { isAdmin, isDismissed: false })).join('');
+  const tailHtml = tailActive
+    ? `<div class="drive-audit-tail">
+        <span>最新行程之后存在未记录里程 <strong>+${fmtNum(tailActive.tail_unrecorded_km, 2)} km</strong>（最新表显 ${fmtNum(tailActive.latest_odometer_km, 1)} km，最后一程终点 ${fmtNum(tailActive.last_end_km, 1)} km）</span>
+        ${isAdmin ? `<button type="button" class="btn btn-ghost btn-xs drive-audit-dismiss-btn" data-issue-key="${escapeHtml(tailActive.issue_key || '')}" data-issue-type="tail" data-drive-id="${tailActive.last_drive_id}" data-prev-id="">已知/归档</button>` : ''}
+      </div>`
+    : '';
+  const dismissedToggleHtml =
+    dismissedCount > 0
+      ? `<label class="drive-audit-arch-check"><input type="checkbox" id="drive-audit-show-dismissed" ${STATE.driveAuditShowDismissed ? 'checked' : ''} /><span>显示已归档项 (${fmtSep(dismissedCount, 0)})</span></label>`
+      : '';
+  return `<div class="drive-audit-bar is-warn${open ? ' is-open' : ''}">
+    <div class="drive-audit-head">
+      <span class="drive-audit-dot"></span>
+      <span class="drive-audit-text">${rangeLabel}里程审计：<strong>${fmtSep(s.anomaly_count || 0, 0)} 处异常</strong> · 累计漏计 <strong>${fmtNum(s.total_missing_km, 1)} km</strong>${dismissedCount > 0 ? ` <span class="drive-audit-arch-pill">已归档 ${fmtSep(dismissedCount, 0)}</span>` : ''}${tipIcon('行程前漏计 = 本程起点表显 − 上一程终点表显；单程偏差 = (终点表显 − 起点表显) − 本程记录里程；末段尾差 = 最新表显 − 最后一程终点。阈值 0.2 km，仅基于行程表只读核算。')}</span>
+      <button type="button" class="btn btn-ghost btn-sm drive-audit-toggle" id="drive-audit-toggle">${open ? '收起明细 ▴' : '展开明细 ▾'}</button>
+      ${seg}
+    </div>
+    <div class="drive-audit-body${open ? '' : ' hidden'}">
+      ${tailHtml}
+      ${rowsHtml ? `<div class="table-wrap"><table class="data-table drive-audit-table"><thead><tr><th>发生时间</th><th>里程口径</th><th>自动归因</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>` : ''}
+      ${dismissedToggleHtml}
+      ${STATE.driveAuditShowDismissed ? buildDismissedSectionHtml() : ''}
+    </div>
+  </div>`;
+}
+
+function openDriveMergeConfirmModal(item) {
+  const prevKm = item.prev_recorded_km != null ? fmtNum(item.prev_recorded_km, 2) : '--';
+  const nextKm = item.recorded_km != null ? fmtNum(item.recorded_km, 2) : '--';
+  const gapKm = item.gap_before_km != null ? fmtNum(item.gap_before_km, 2) : '0.00';
+  const mergedKm = item.estimated_merged_km != null ? fmtNum(item.estimated_merged_km, 2) : '--';
+  const gapSec = item.gap_seconds != null ? fmtDurationHuman(item.gap_seconds) : '--';
+  const prevSpan = `${escapeHtml((item.prev_start_date_local || '').slice(5, 16))} → ${escapeHtml((item.prev_end_date_local || '').slice(11, 16))}`;
+  const nextSpan = `${escapeHtml((item.start_date_local || '').slice(5, 16))} → ${escapeHtml((item.end_date_local || '').slice(11, 16))}`;
+
+  const html = `<div class="drive-merge-preview">
+    <div class="drive-merge-grid">
+      <div class="drive-merge-card">
+        <div class="drive-merge-label">前段行程 #${item.prev_drive_id}</div>
+        <div class="drive-merge-val">${prevKm} km</div>
+        <div class="drive-merge-sub">${prevSpan}</div>
+      </div>
+      <div class="drive-merge-card">
+        <div class="drive-merge-label">后段行程 #${item.drive_id}</div>
+        <div class="drive-merge-val">${nextKm} km</div>
+        <div class="drive-merge-sub">${nextSpan}</div>
+      </div>
+      <div class="drive-merge-card is-highlight">
+        <div class="drive-merge-label">合并后总里程</div>
+        <div class="drive-merge-val">${mergedKm} km</div>
+        <div class="drive-merge-sub">间隔 ${escapeHtml(gapSec)} · 吃回盲区 +${gapKm} km</div>
+      </div>
+    </div>
+    <p class="drive-merge-note">安全确认：合并将在单个原子事务内完成——后段轨迹点将归入前段并移除重复切分记录，同时按首尾表显重算里程与能耗汇总，不破坏休眠时间轴。此操作不可撤销。</p>
+    <div class="drive-merge-footer">
+      <button type="button" class="btn btn-ghost" id="btn-cancel-drive-merge">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-drive-merge">确认合并两段行程</button>
+    </div>
+  </div>`;
+
+  openModal('合并相邻误切行程', `前段 #${item.prev_drive_id} + 后段 #${item.drive_id}`, html);
+  document.getElementById('btn-cancel-drive-merge')?.addEventListener('click', closeModal);
+  const confirmBtn = document.getElementById('btn-confirm-drive-merge');
+  confirmBtn?.addEventListener('click', async () => {
+    if (confirmBtn.disabled) return;
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = '正在合并...';
+    try {
+      const resp = await apiFetch('/api/drives/merge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prev_drive_id: Number(item.prev_drive_id),
+          next_drive_id: Number(item.drive_id),
+        }),
+      });
+      closeModal();
+      const r = resp?.result || {};
+      toast(
+        `已合并行程 #${r.merged_drive_id}，合并后 ${fmtNum(r.merged_distance_km, 2)} km（吃回盲区 +${fmtNum(r.recovered_gap_km, 2)} km）`,
+        'success',
+        4600
+      );
+      await Promise.all([loadDriveAuditBar(), loadDrivesView(STATE.drivesPage)]);
+    } catch (err) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = '确认合并两段行程';
+      toast(`合并失败：${err.message || '未知错误'}`, 'error', 4600);
+    }
+  });
+}
+
+async function loadDriveAuditBar() {
+  const host = document.getElementById('drives-audit-bar');
+  if (!host) return;
+  try {
+    const res = await apiFetch(`/api/drives/audit?days=${STATE.driveAuditDays}`);
+    host.innerHTML = renderDriveAuditBar(res);
+    loadDriveAuditBarBind(host, res);
+  } catch (err) {
+    host.innerHTML = '';
+  }
+}
+
+function loadDriveAuditBarBind(host, res) {
+  const allItems = [...(res.active_issues || res.items || []), ...(res.dismissed_issues || [])];
+
+  host.querySelectorAll('button[data-audit-days]').forEach((b) =>
+    b.addEventListener('click', () => {
+      STATE.driveAuditDays = Number(b.dataset.auditDays);
+      loadDriveAuditBar();
+    })
+  );
+  host.querySelector('#drive-audit-toggle')?.addEventListener('click', () => {
+    STATE.driveAuditOpen = !STATE.driveAuditOpen;
+    host.innerHTML = renderDriveAuditBar(res);
+    loadDriveAuditBarBind(host, res);
+  });
+  host.querySelector('#drive-audit-dismissed-toggle')?.addEventListener('click', () => {
+    STATE.driveAuditShowDismissed = !STATE.driveAuditShowDismissed;
+    host.innerHTML = renderDriveAuditBar(res);
+    loadDriveAuditBarBind(host, res);
+  });
+  host.querySelector('#drive-audit-show-dismissed')?.addEventListener('change', (e) => {
+    STATE.driveAuditShowDismissed = Boolean(e.target.checked);
+    host.innerHTML = renderDriveAuditBar(res);
+    loadDriveAuditBarBind(host, res);
+  });
+  host.querySelectorAll('.drive-audit-view-btn').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openDriveDetailModal(Number(btn.dataset.viewDriveId));
+    })
+  );
+  host.querySelectorAll('.drive-audit-merge-btn').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const prevId = Number(btn.dataset.prevId);
+      const nextId = Number(btn.dataset.nextId);
+      const match = allItems.find((it) => Number(it.prev_drive_id) === prevId && Number(it.drive_id) === nextId);
+      if (match) openDriveMergeConfirmModal(match);
+    })
+  );
+  host.querySelectorAll('.drive-audit-dismiss-btn').forEach((btn) =>
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const issueKey = btn.dataset.issueKey;
+      if (!issueKey) {
+        toast('归档失败：缺少异常标识键', 'error');
+        return;
+      }
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '归档中...';
+      try {
+        await apiFetch('/api/drives/audit/dismiss', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            issue_key: issueKey,
+            issue_type: btn.dataset.issueType || 'gap_before',
+            drive_id: btn.dataset.driveId ? Number(btn.dataset.driveId) : null,
+            prev_drive_id: btn.dataset.prevId ? Number(btn.dataset.prevId) : null,
+          }),
+        });
+        toast('已标记为已知并归档', 'success');
+        await Promise.all([loadDriveAuditBar(), loadDrivesView(STATE.drivesPage)]);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = origText;
+        toast(`归档失败：${err.message || '未知错误'}`, 'error', 4600);
+      }
+    })
+  );
+  host.querySelectorAll('.drive-audit-restore-btn').forEach((btn) =>
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const issueKey = btn.dataset.issueKey;
+      if (!issueKey) {
+        toast('恢复失败：缺少异常标识键', 'error');
+        return;
+      }
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '恢复中...';
+      try {
+        await apiFetch(`/api/drives/audit/dismiss?issue_key=${encodeURIComponent(issueKey)}`, {
+          method: 'DELETE',
+        });
+        toast('已恢复该异常提示', 'success');
+        await Promise.all([loadDriveAuditBar(), loadDrivesView(STATE.drivesPage)]);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = origText;
+        toast(`恢复失败：${err.message || '未知错误'}`, 'error', 4600);
+      }
+    })
+  );
+}
+
+function navigateToDriveAudit() {
+  STATE.driveAuditOpen = true;
+  STATE.drivesTab = 'list';
+  STATE.drivesSection = 'records';
+  document.querySelectorAll('#drives-mode-tabs button').forEach((b) =>
+    b.classList.toggle('active', b.dataset.drivesTab === 'list')
+  );
+  switchView('drives');
+  setTimeout(() => document.getElementById('drives-audit-bar')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 350);
+}
+
 async function loadDrivesView(page = STATE.drivesPage) {
   const recPane = document.getElementById('drives-records-pane');
   const fpPane = document.getElementById('drives-footprint-pane');
@@ -1271,6 +1658,8 @@ async function loadDrivesView(page = STATE.drivesPage) {
 
   const filterCard = document.getElementById('drives-filter-card');
   if (filterCard) filterCard.classList.toggle('hidden', STATE.drivesTab !== 'list');
+  const auditBar = document.getElementById('drives-audit-bar');
+  if (auditBar) auditBar.classList.toggle('hidden', STATE.drivesTab !== 'list');
 
   if (STATE.drivesTab === 'timeline') {
     await loadTimelineView();
@@ -1282,6 +1671,7 @@ async function loadDrivesView(page = STATE.drivesPage) {
   }
 
   STATE.drivesPage = page;
+  loadDriveAuditBar();
   const container = document.getElementById('drives-list-container');
   const params = new URLSearchParams({
     page: String(page),
@@ -1350,7 +1740,7 @@ async function loadDrivesView(page = STATE.drivesPage) {
           ? `${d.start_battery_level ?? '--'}% → ${d.end_battery_level ?? '--'}%`
           : '--';
         const energySub = d.energy_used_kwh != null ? `-${fmtNum(d.energy_used_kwh, 2)} 度` : '';
-        const badgesHtml = renderDriveStatusBadgesHtml(d);
+        const badgesHtml = renderDriveStatusBadgesHtml(d) + renderDriveAuditBadgeHtml(d);
         return `
       <tr class="clickable drive-list-row" data-drive-id="${d.id}">
         <td class="drive-thumb-cell">${renderMiniRouteSvg(d.route_points, d.id)}</td>
@@ -1780,7 +2170,7 @@ async function openDriveDetailModal(driveId, opts = {}) {
         ? `↑ ${ascentM != null ? fmtNum(ascentM, 0) : '--'} m / ↓ ${descentM != null ? fmtNum(descentM, 0) : '--'} m`
         : '--';
 
-    const detailBadgesHtml = renderDriveStatusBadgesHtml(s, { modal: true });
+    const detailBadgesHtml = renderDriveStatusBadgesHtml(s, { modal: true }) + renderDriveAuditBadgeHtml(d, { modal: true });
     const locateFooterHtml = showLocateBtn
       ? `<div class="modal-inplace-footer">
            <span class="modal-inplace-hint">关闭弹窗将停留在当前页面与滚动位置</span>
@@ -3658,7 +4048,7 @@ function renderBatteryViewContent() {
       <div class="kpi-card">
         <div class="kpi-label battery-kpi-label"><span>未记录里程${tipIcon(tipUnrec)}</span></div>
         <div class="kpi-value">${health.unrecorded_distance_km != null ? `${fmtNum(health.unrecorded_distance_km, 1)} <small style="font-size:14px;">km</small>` : '--'}</div>
-        <div class="kpi-sub">总表显里程与已记录行程里程差值</div>
+        <div class="kpi-sub">总表显里程与已记录行程里程差值 <button type="button" class="drive-audit-link" id="jump-to-drive-audit-btn">查看审计明细 ↗</button></div>
       </div>
     </div>
 
@@ -3806,6 +4196,7 @@ function renderBatteryViewContent() {
   });
 
   document.getElementById('jump-to-battery-calib-btn')?.addEventListener('click', navigateToBatteryCalibration);
+  document.getElementById('jump-to-drive-audit-btn')?.addEventListener('click', navigateToDriveAudit);
 
   if (health.samples && health.samples.length) {
     renderBatteryHealthChart(document.getElementById('battery-health-chart'), health, STATE.theme);
@@ -6408,7 +6799,7 @@ async function refreshParkedDrainSection(days) {
     }
   } catch (err) {
     if (err.status !== 401) {
-      showToast(`切换时间窗口失败：${err.message}`, 'error');
+      toast(`切换时间窗口失败：${err.message}`, 'error');
     }
   }
 }
@@ -8469,12 +8860,13 @@ const GUIDE_SECTIONS = [
       </div>
       <ul>
         <li><strong>筛选栏与行程详情</strong>：支持按起止地点/围栏关键词、最小里程（km）、中文起止日期选择器筛选，默认勾选 <code>隐藏极短挪车</code> 过滤地库挪车干扰；点击任意行程即可打开高德/OSM 轨迹地图、回放滑块与速度/功率/海拔/电量联动曲线。</li>
+        <li><strong>行程里程审计与闭环处置</strong>：行程页顶部的摘要条会自动核对「表显里程」与「行程记录里程」。绿色表示无未处理异常；出现橙色提示时点击「展开明细」，可看到每一处 <code>前序漏计</code>、<code>表显多增</code> 与末段尾差及自动归因。管理员可对历史导入或已知差异点击「已知/归档」消警（不篡改原数据，随时可展开已归档项恢复），对间隔 ≤ 10 分钟且中间无充电的严格相邻误切行程提供带多重安全锁的「合并两段行程」，原子吃回弱网盲区里程。</li>
         <li><strong>一箱电实跑</strong>：按两次有效充电自动切分，过滤原地二次插枪伪周期，用 <code>绿/蓝/橙</code> 电池区间条直观呈现每箱电消耗深度。</li>
         <li><strong>统一时间线</strong>：把行程、充电与关键事件按时间轴串成清晰日记，方便回看一整天去了哪里。</li>
         <li><strong>足迹与热力（秒开提速）</strong>：默认展示 DPR 零漂移自绘热力图；右上角一键切换 <strong>轨迹线网</strong>（电光蓝 <code>#3b82f6</code> 路网抽稀）与时间窗（<code>近30天 / 近90天 / 近1年 / 全部</code>）。后端已开启 <strong>GZip 压缩 + 紧凑数组 + 智能缓存</strong>，切回页签秒开；下方放大显示 5 张核心汇总卡（总里程、充入/耗用电量、综合充电效率与真实总电费）及行政区/常去地点榜。</li>
       </ul>
     `,
-    md: `## ④ 行程与足迹地图\n- 严格拆分 3 类徽章：低温锁电（冰青雪花）、空调（天蓝风扇）、电池加热（暖橙波形）。\n- 行程列表支持地点/里程/中文起止日期筛选与「隐藏极短挪车」，顶栏可生成行程简报。\n- 足迹地图支持热力图/轨迹线网秒开切换（GZip+紧凑数组+缓存）与放大 5 项汇总指标卡。`,
+    md: `## ④ 行程与足迹地图\n- 严格拆分 3 类徽章：低温锁电（冰青雪花）、空调（天蓝风扇）、电池加热（暖橙波形）。\n- 行程列表支持地点/里程/中文起止日期筛选与「隐藏极短挪车」，顶栏可生成行程简报。\n- 行程页顶部「里程审计」摘要条：自动发现行程前漏计、单程表显偏差与末段尾差（阈值 0.2 km），可展开明细并跳转对应行程；行程列表/详情对异常行程显示橙色警示徽章。\n- 足迹地图支持热力图/轨迹线网秒开切换（GZip+紧凑数组+缓存）与放大 5 项汇总指标卡。`,
   },
   {
     id: 'charging',
@@ -8739,7 +9131,7 @@ const GUIDE_SECTIONS = [
     id: 'changelog',
     title: '⑫ 版本演进与关于',
     short: '⑫ 版本与关于',
-    badge: 'v20261231a',
+    badge: 'v20261231e',
     html: `
       <div class="guide-about-card">
         <div class="guide-about-top">
@@ -8751,7 +9143,7 @@ const GUIDE_SECTIONS = [
           <div>
             <div class="guide-about-brand-line">
               <span class="guide-about-brand">Tesla Pulse</span>
-              <span class="guide-cl-ver">v20261231a</span>
+              <span class="guide-cl-ver">v20261231e</span>
             </div>
             <div class="guide-about-sub">由 Ou × Gemini × Antigravity 合力完成</div>
           </div>
@@ -8766,6 +9158,30 @@ const GUIDE_SECTIONS = [
       <h4>版本演进时间轴</h4>
       <div class="guide-changelog-tl">
         <div class="guide-cl-item is-latest">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20261231e</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-fix">地图修复 + 足迹秒开</span></div>
+          <div class="guide-cl-title">修复 Safari 全站地图空白 + 足迹轨迹预计算提速 + 审计时长人性化</div>
+          <p class="guide-cl-desc">① 移除 <code>.map-box</code> 上的 <code>isolation: isolate</code>（改用移动端精准子层 z-index 控权），彻底解决 macOS Safari 下高德 WebGL 地图画布裁剪空白问题，同时保留手机端底栏不被地图遮挡，并补齐 SDK 失败清晰提示与自动 resize；② 新增轻量级预计算轨迹表 <code>drive_track_summaries</code>（复用后台低内存流式单遍回填 + 实时增量更新）与水位缓存，消除「足迹与热力」450 趟 N+1 轨迹回表慢查询；③ 行程审计明细、归档项、详情提示与合并弹窗的间隔时长统一升级为秒/分/小时/天人性化展示。</p>
+        </div>
+        <div class="guide-cl-item">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20261231d</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-fix">稳定性与交互修复</span></div>
+          <div class="guide-cl-title">流式低内存回填加固 + 归档/合并按钮修复</div>
+          <p class="guide-cl-desc">① <code>drive_energy_stats</code> 后台回填升级为 <code>fetchmany</code> 严格分块流式处理，限定单连接 8 MB 页缓存并增加单批异常退避隔离，保障 1 GB 容器长期稳定运行；② 修复 <code>apiFetch</code> 未为 JSON 请求体自动附带 <code>Content-Type: application/json</code> 引发的 422 校验失败以及提示函数名错写导致的静默失败，补齐归档/恢复/合并按钮的加载态与清晰中文 Toast 反馈。</p>
+        </div>
+        <div class="guide-cl-item">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20261231c</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-perf">提速 + 处置闭环</span></div>
+          <div class="guide-cl-title">电池页预计算汇总提速 + 行程审计消警与安全合并闭环</div>
+          <p class="guide-cl-desc">① 新增轻量级增量预计算表 drive_energy_stats（后台低锁分批回填 + 行程结束/合并/导入实时增量更新）与电池页水位单飞缓存，彻底消灭速度电耗、动能回收在大表上的多秒冷扫描，新行程结束或跨日不再击穿缓存；② 补齐「行程里程审计」完整处置闭环：管理员可将历史或已知异常标记「已知/归档」消警并随时恢复，对间隔 ≤ 10 分钟且中间无充电的严格相邻误切行程支持带多重安全锁的一键原子合并，自动吃回弱网盲区里程并同步刷新统计。</p>
+        </div>
+        <div class="guide-cl-item">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20261231b</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-fix">故障修复 + 新功能</span></div>
+          <div class="guide-cl-title">行驶中断连 180 秒宽限续接 + 行程里程审计</div>
+          <p class="guide-cl-desc">① 行驶中遇到单次 HTTP 408 / 网络超时不再立刻切断行程：先用不唤醒的轻检接口核实，轻检为 online 时保持行程并短间隔重试，为 offline（隧道/地库）时只做轻检探测，180 秒内恢复则无缝续接，超时才按最后一帧安全收尾，轻检 asleep 立即结束；停放/怠速的休眠退避逻辑保持不变。② 新增「行程里程审计」：自动发现行程前漏计缺口、单程表显偏差与末段未建程尾差并给出通俗归因，行程页顶部可展开明细，行程列表与详情带警示徽章，电池页「未记录里程」卡可一键直达；行程结束时实时自检，缺口 ≥ 0.5 km 写入审计日志并可在推送中附带提示。全程只读 drives 表，不扫描千万行 positions。</p>
+        </div>
+        <div class="guide-cl-item">
           <span class="guide-cl-dot"></span>
           <div class="guide-cl-head"><span class="guide-cl-ver">v20261231a</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-perf">性能优化</span></div>
           <div class="guide-cl-title">电池与休眠页零表结构深度提速（并发单飞锁 + 增量持久化缓存）</div>
@@ -8941,14 +9357,14 @@ const GUIDE_SECTIONS = [
         </div>
       </div>
     `,
-    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20261231a\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
+    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20261231e\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20261231e\`：移除 .map-box isolation: isolate 根治 Safari 高德 WebGL 地图空白（同时保留手机端底栏防遮挡）并补齐失败可见提示；新增 drive_track_summaries 预计算抽稀轨迹表与水位缓存消除足迹页慢查询；行程审计间隔时长升级为秒/分/小时/天人性化显示。\n- \`v20261231d\`：drive_energy_stats 后台回填升级为 fetchmany 严格流式分块与 8 MB 缓存上限并隔离单批异常；修复 apiFetch 缺失 Content-Type: application/json 导致的 422 报错与归档/恢复/合并按钮提示静默吞错问题，补齐加载态与中文错误提示。\n- \`v20261231c\`：电池健康与全季能耗页新增增量预计算汇总表 drive_energy_stats（后台低锁分批回填 + 实时增量更新）与水位单飞缓存，彻底消灭速度电耗/动能回收冷扫描；行程里程审计补齐「已知/归档」消警恢复与带安全锁的相邻误切行程一键原子合并。\n- \`v20261231b\`：行驶中单次 HTTP 408/网络超时不再切断行程（180 秒宽限：轻检 online 保持并短间隔重试，offline 仅轻检探测，asleep 立即结束，超时按最后有效帧收尾）；新增行程里程审计（行程前漏计、单程表显偏差、末段尾差，含通俗归因、行程页摘要条与明细、列表/详情徽章、电池页未记录里程一键直达、行程结束实时自检与推送提示）。\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
   },
 ];
 
 function formatGuideMarkdown() {
   return [
     '# Tesla Pulse 使用说明手册',
-    '> 版本：v20261231a ｜ 由 Ou × Gemini × Antigravity 合力完成',
+    '> 版本：v20261231e ｜ 由 Ou × Gemini × Antigravity 合力完成',
     '',
     ...GUIDE_SECTIONS.map((s) => `${s.md}\n`),
   ].join('\n');
@@ -8981,7 +9397,7 @@ function openUserGuideModal(initialSectionId = null) {
       <div class="guide-content" id="guide-content">${bodyHtml}</div>
     </div>
     <div class="guide-footer">
-      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20261231a 同步</span>
+      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20261231e 同步</span>
       <div class="briefing-footer-actions">
         <button type="button" id="guide-copy-md-btn" class="btn btn-primary btn-sm">一键复制 Markdown 手册</button>
         <button type="button" id="guide-close-btn" class="btn btn-secondary btn-sm">关闭</button>
@@ -8989,7 +9405,7 @@ function openUserGuideModal(initialSectionId = null) {
     </div>
   `;
 
-  openModal('Tesla Pulse 产品使用手册', '版本 v20261231a · 零基础车主完整图文指南', html);
+  openModal('Tesla Pulse 产品使用手册', '版本 v20261231e · 零基础车主完整图文指南', html);
   const box = document.getElementById('modal-box');
   if (box) box.classList.add('modal-guide');
 
@@ -10610,7 +11026,7 @@ async function loadSettingsView() {
       </div>
 
       <footer class="settings-credits-footer">
-        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20261231a</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
+        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20261231e</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
         <button type="button" id="settings-open-changelog-btn" class="settings-credits-link">查看版本更新明细 ↗</button>
       </footer>
     `;
@@ -11358,9 +11774,10 @@ async function refreshMapConfig() {
 // Auth & Bootstrap
 // ---------------------------------------------------------------------------
 
-async function enterApp(username) {
+async function enterApp(username, role) {
   STATE.authenticated = true;
   STATE.username = username || 'admin';
+  STATE.userRole = role || 'viewer';
   const uEl = document.getElementById('current-username');
   if (uEl) uEl.textContent = STATE.username;
   const muEl = document.getElementById('mobile-current-username');
@@ -11409,7 +11826,7 @@ function bindGlobalEvents() {
       if (!res.ok) {
         throw new Error(data.detail || '用户名或密码错误');
       }
-      await enterApp(data.username);
+      await enterApp(data.username, data.role);
     } catch (err) {
       errEl.textContent = err.message || '登录失败';
       errEl.classList.remove('hidden');
@@ -11673,7 +12090,7 @@ async function bootstrap() {
   applyTheme(STATE.themeMode);
   applySidebarCollapsed(STATE.sidebarCollapsed);
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js?v=20261231a', { scope: '/' }).catch(() => {});
+    navigator.serviceWorker.register('/sw.js?v=20261231b', { scope: '/' }).catch(() => {});
     navigator.serviceWorker.addEventListener('message', (event) => {
       const msg = event.data;
       if (!msg || msg.type !== 'NAVIGATE_VIEW' || !msg.url) return;
@@ -11692,7 +12109,7 @@ async function bootstrap() {
     const me = await fetch('/api/auth/me', { credentials: 'same-origin' });
     if (me.ok) {
       const data = await me.json();
-      await enterApp(data.username);
+      await enterApp(data.username, data.role);
       return;
     }
   } catch (_) {

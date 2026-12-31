@@ -370,6 +370,46 @@ CREATE TABLE IF NOT EXISTS telemetry_raw_archives (
     payload_zlib BLOB NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS drive_energy_stats (
+    drive_id INTEGER PRIMARY KEY,
+    car_id INTEGER NOT NULL DEFAULT 1,
+    start_date TEXT,
+    end_date TEXT,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    sampling_step INTEGER NOT NULL DEFAULT 1,
+    has_speed_sample INTEGER NOT NULL DEFAULT 0,
+    speed_buckets_json TEXT,
+    regen_metrics_json TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS drive_track_summaries (
+    drive_id INTEGER PRIMARY KEY,
+    car_id INTEGER NOT NULL DEFAULT 1,
+    start_date TEXT,
+    end_date TEXT,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    point_count INTEGER NOT NULL DEFAULT 0,
+    min_lat REAL,
+    max_lat REAL,
+    min_lng REAL,
+    max_lng REAL,
+    track_gcj_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS drive_audit_dismissals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    car_id INTEGER NOT NULL DEFAULT 1,
+    issue_key TEXT NOT NULL,
+    issue_type TEXT NOT NULL,
+    drive_id INTEGER,
+    prev_drive_id INTEGER,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(car_id, issue_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_states_start ON states(start_date);
 CREATE INDEX IF NOT EXISTS idx_states_car_start ON states(car_id, start_date);
 CREATE INDEX IF NOT EXISTS idx_addresses_lat_lng ON addresses(latitude, longitude);
@@ -380,6 +420,9 @@ CREATE INDEX IF NOT EXISTS idx_wake_audit_events_car_start ON wake_audit_events(
 CREATE INDEX IF NOT EXISTS idx_wake_audit_events_type_start ON wake_audit_events(event_type, start_time);
 CREATE INDEX IF NOT EXISTS idx_raw_archives_car_date ON telemetry_raw_archives(car_id, date);
 CREATE INDEX IF NOT EXISTS idx_raw_archives_car_reason_date ON telemetry_raw_archives(car_id, trigger_reason, date);
+CREATE INDEX IF NOT EXISTS idx_drive_energy_stats_car_start ON drive_energy_stats(car_id, start_date);
+CREATE INDEX IF NOT EXISTS idx_drive_track_summaries_car_start ON drive_track_summaries(car_id, start_date);
+CREATE INDEX IF NOT EXISTS idx_drive_audit_dismissals_car ON drive_audit_dismissals(car_id);
 """
 
 POSITION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (

@@ -166,6 +166,10 @@ _PARKED_DRAIN_CACHE = _SingleflightCache(max_items=32)
 _SOC_COMPARISON_CACHE = _SingleflightCache(max_items=32)
 _SPEED_EFF_CACHE = _SingleflightCache(max_items=16)
 _REGEN_STORE_CACHE = _SingleflightCache(max_items=16)
+_BATTERY_HEALTH_CACHE = _SingleflightCache(max_items=32)
+_TEMP_EFF_CACHE = _SingleflightCache(max_items=32)
+_MONTHLY_EFF_CACHE = _SingleflightCache(max_items=32)
+_FOOTPRINT_PLACES_CACHE = _SingleflightCache(max_items=16)
 
 
 def _get_derived_cache_dir(conn: sqlite3.Connection) -> Path | None:
@@ -266,11 +270,51 @@ def _get_latest_drive_pos_sig(
     return (open_drive_id, int(pos_row["id"] or 0), str(pos_row["date"] or ""))
 
 
+def _get_battery_watermark(conn: sqlite3.Connection, car_id: int) -> tuple[Any, ...]:
+    """O(log N) watermark covering completed drives, charges, and OTA updates for battery caches."""
+    d_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt, MAX(id) AS max_id, MAX(end_date) AS max_end
+        FROM drives
+        WHERE car_id = ? AND end_date IS NOT NULL
+        """,
+        (car_id,),
+    ).fetchone()
+    c_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt, MAX(id) AS max_id, MAX(end_date) AS max_end
+        FROM charging_processes
+        WHERE car_id = ?
+        """,
+        (car_id,),
+    ).fetchone()
+    u_row = conn.execute(
+        "SELECT COUNT(*) AS cnt, MAX(id) AS max_id FROM updates WHERE car_id = ?",
+        (car_id,),
+    ).fetchone()
+    return (
+        int(d_row["cnt"] or 0) if d_row else 0,
+        int(d_row["max_id"] or 0) if d_row else 0,
+        str(d_row["max_end"] or "") if d_row else "",
+        int(c_row["cnt"] or 0) if c_row else 0,
+        int(c_row["max_id"] or 0) if c_row else 0,
+        str(c_row["max_end"] or "") if c_row else "",
+        int(u_row["cnt"] or 0) if u_row else 0,
+        int(u_row["max_id"] or 0) if u_row else 0,
+    )
+
+
 def _clear_analytics_caches() -> None:
     _PARKED_DRAIN_CACHE.clear()
     _SOC_COMPARISON_CACHE.clear()
     _SPEED_EFF_CACHE.clear()
     _REGEN_STORE_CACHE.clear()
+    _BATTERY_HEALTH_CACHE.clear()
+    _TEMP_EFF_CACHE.clear()
+    _MONTHLY_EFF_CACHE.clear()
+    _FOOTPRINT_PLACES_CACHE.clear()
+    with _FOOTPRINT_CACHE_LOCK:
+        _FOOTPRINT_MEM_CACHE.clear()
     _clear_regen_savings_cache()
 
 
@@ -2028,7 +2072,7 @@ def list_drives(
             d.id, d.start_date, d.end_date, d.outside_temp_avg, d.inside_temp_avg,
             d.speed_max, d.power_max, d.power_min, d.distance, d.duration_min,
             d.start_km, d.end_km, d.start_rated_range_km, d.end_rated_range_km,
-            d.start_ideal_range_km, d.end_ideal_range_km,
+            d.start_ideal_range_km, d.end_ideal_range_km, d.car_id,
             d.start_address_id, d.end_address_id,
             d.start_geofence_id, d.end_geofence_id,
             COALESCE(sa.name, sa.display_name) AS start_address_name,
@@ -2323,6 +2367,7 @@ def list_drives(
                 "start_geofence_name": r["start_geofence_name"],
                 "end_geofence_name": r["end_geofence_name"],
                 "route_points": route_points_map.get(int(r["id"]), []),
+                **_drive_audit_fields(conn, car_id, r),
                 **metrics,
             }
         )
@@ -2338,6 +2383,74 @@ def list_drives(
         "hidden_short_count": hidden_short_count,
         "summary": summary,
     }
+
+
+def _drive_audit_fields(conn: sqlite3.Connection, car_id: int, drive_row: Mapping[str, Any]) -> dict[str, Any]:
+    """Per-drive odometer audit badge fields via one indexed ``drives`` point lookup (no positions scan)."""
+    from backend import drive_audit as _da
+
+    try:
+        prev = conn.execute(
+            """
+            SELECT id, end_km, end_date FROM drives
+            WHERE car_id = ? AND end_date IS NOT NULL AND end_km IS NOT NULL
+              AND (start_date < ? OR (start_date = ? AND id < ?))
+            ORDER BY start_date DESC, id DESC LIMIT 1
+            """,
+            (car_id, drive_row["start_date"], drive_row["start_date"], drive_row["id"]),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        prev = None
+    prev_end = float(prev["end_km"]) if prev is not None else None
+    prev_id = int(prev["id"]) if prev is not None else None
+    f = _da.compute_flags(prev_end, drive_row["start_km"], drive_row["end_km"], drive_row["distance"])
+    itype = "both" if (f["has_gap_before"] and f["has_odo_diff"]) else ("gap_before" if f["has_gap_before"] else ("odo_diff" if f["has_odo_diff"] else "ok"))
+    issue_key = _da.make_issue_key(itype, int(drive_row["id"]), prev_id) if f["flagged"] else None
+    dismissed = False
+    if f["flagged"] and issue_key:
+        try:
+            dm = conn.execute(
+                "SELECT 1 FROM drive_audit_dismissals WHERE car_id = ? AND issue_key = ? LIMIT 1",
+                (car_id, issue_key),
+            ).fetchone()
+            dismissed = dm is not None
+        except sqlite3.OperationalError:
+            dismissed = False
+    return {
+        "gap_before_km": f["gap_before_km"] if f["has_gap_before"] else 0.0,
+        "odo_diff_km": f["odo_diff_km"] if f["has_odo_diff"] else 0.0,
+        "has_gap_before": f["has_gap_before"],
+        "has_odo_diff": f["has_odo_diff"],
+        "audit_flagged": bool(f["flagged"] and not dismissed),
+        "audit_raw_flagged": bool(f["flagged"]),
+        "audit_dismissed": dismissed,
+        "audit_issue_key": issue_key,
+        "audit_detail": {
+            "prev_end_km": prev_end,
+            "start_km": drive_row["start_km"],
+            "end_km": drive_row["end_km"],
+            "odo_delta_km": f["odo_delta_km"],
+            "recorded_km": drive_row["distance"],
+        },
+    }
+
+
+def get_drive_odometer_audit(
+    conn: sqlite3.Connection,
+    car_id: int = 1,
+    days: int = 30,
+    timezone: str = "Asia/Shanghai",
+) -> dict[str, Any]:
+    """Drive Odometer Audit: gaps before drives, in-drive odometer deviation, and tail difference."""
+    from backend import drive_audit as _da
+
+    days = int(days)
+    if days not in _da.ALLOWED_DAYS:
+        days = 30
+    since_utc = None
+    if days > 0:
+        since_utc = (datetime.now(_UTC) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    return _da.build_audit(conn, car_id=car_id, days=days, timezone=timezone, since_utc=since_utc)
 
 
 def get_drive_detail(
@@ -2533,6 +2646,7 @@ def get_drive_detail(
             "cold_lock_released_pct": cold_lock_released_d,
             "has_climate": has_climate_d,
             "has_battery_heating": has_battery_heating_d,
+            **_drive_audit_fields(conn, car_id, row),
             **metrics,
         },
         "summary": {
@@ -4294,11 +4408,7 @@ def get_battery_health(
     new_car_usable_kwh: float | None = None,
     include_cold: bool = False,
 ) -> dict[str, Any]:
-    """LFP-optimized battery capacity/range health trend with optional sub-zero cold-soak filtering.
-
-    Supports configurable moving average window (5 or 10), optional ``include_cold`` toggle,
-    and optional per-car ``new_car_usable_kwh`` calibration (30..150 kWh) stored in app_settings.
-    """
+    """LFP-optimized battery capacity/range health trend with optional sub-zero cold-soak filtering."""
     window_size = 10 if int(ma_window) == 10 else 5
     efficiency = _get_car_efficiency(conn, car_id)
 
@@ -4313,6 +4423,43 @@ def get_battery_health(
                 cal_kwh = round(cal_f, 2)
         except (TypeError, ValueError):
             cal_kwh = None
+
+    wm = _get_battery_watermark(conn, car_id)
+    cache_key = (
+        _get_db_cache_identity(conn),
+        int(car_id),
+        str(timezone),
+        window_size,
+        bool(include_cold),
+        cal_kwh,
+        round(efficiency, 5),
+        wm,
+    )
+    res, _ = _BATTERY_HEALTH_CACHE.get_or_compute(
+        cache_key,
+        lambda: _compute_battery_health(
+            conn,
+            car_id=car_id,
+            timezone=timezone,
+            window_size=window_size,
+            efficiency=efficiency,
+            cal_kwh=cal_kwh,
+            include_cold=include_cold,
+        ),
+    )
+    return res
+
+
+def _compute_battery_health(
+    conn: sqlite3.Connection,
+    *,
+    car_id: int,
+    timezone: str,
+    window_size: int,
+    efficiency: float,
+    cal_kwh: float | None,
+    include_cold: bool,
+) -> dict[str, Any]:
 
     cs_row = conn.execute(
         """
@@ -4648,19 +4795,50 @@ def get_soc_comparison(
         start_dt = end_dt - timedelta(days=num_days)
         start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        # Stream aligned frames in index order via idx_positions_car_date (no temp B-tree GROUP BY)
-        cur = conn.execute(
-            """
-            SELECT date, battery_level, usable_battery_level, outside_temp
-            FROM positions
-            WHERE car_id = ?
-              AND date >= ?
-              AND battery_level IS NOT NULL
-              AND usable_battery_level IS NOT NULL
-            ORDER BY date ASC
-            """,
-            (car_id, start_str),
-        )
+        # Stream aligned frames in index order via idx_positions_car_date (no temp B-tree GROUP BY).
+        # For multi-week windows (>7d) with >150k rows, stride-sample to keep hourly averages fast.
+        soc_step = 1
+        if num_days > 7:
+            hi_p = conn.execute(
+                "SELECT id FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
+                (car_id,),
+            ).fetchone()
+            lo_p = conn.execute(
+                "SELECT id FROM positions WHERE car_id = ? AND date >= ? ORDER BY date ASC LIMIT 1",
+                (car_id, start_str),
+            ).fetchone()
+            if hi_p is not None and lo_p is not None:
+                p_span = max(1, int(hi_p["id"]) - int(lo_p["id"]) + 1)
+                if p_span > 150_000:
+                    soc_step = max(1, p_span // 120_000)
+
+        if soc_step > 1:
+            cur = conn.execute(
+                """
+                SELECT date, battery_level, usable_battery_level, outside_temp
+                FROM positions
+                WHERE car_id = ?
+                  AND date >= ?
+                  AND battery_level IS NOT NULL
+                  AND usable_battery_level IS NOT NULL
+                  AND (id % ? = 0)
+                ORDER BY date ASC
+                """,
+                (car_id, start_str, soc_step),
+            )
+        else:
+            cur = conn.execute(
+                """
+                SELECT date, battery_level, usable_battery_level, outside_temp
+                FROM positions
+                WHERE car_id = ?
+                  AND date >= ?
+                  AND battery_level IS NOT NULL
+                  AND usable_battery_level IS NOT NULL
+                ORDER BY date ASC
+                """,
+                (car_id, start_str),
+            )
 
         merged: dict[str, dict[str, Any]] = {}
         cur_bucket: str | None = None
@@ -4791,6 +4969,21 @@ def _classify_temp_bucket(temp: float) -> str:
 def get_temperature_efficiency(conn: sqlite3.Connection, car_id: int = 1) -> dict[str, Any]:
     """Analyze Wh/km, rated range achievement %, and cabin-ambient delta across temperature buckets."""
     efficiency = _get_car_efficiency(conn, car_id)
+    wm = _get_battery_watermark(conn, car_id)
+    cache_key = (_get_db_cache_identity(conn), int(car_id), round(efficiency, 5), wm[:3])
+    res, _ = _TEMP_EFF_CACHE.get_or_compute(
+        cache_key,
+        lambda: _compute_temperature_efficiency(conn, car_id=car_id, efficiency=efficiency),
+    )
+    return res
+
+
+def _compute_temperature_efficiency(
+    conn: sqlite3.Connection,
+    *,
+    car_id: int,
+    efficiency: float,
+) -> dict[str, Any]:
     rows = conn.execute(
         """
         SELECT distance, outside_temp_avg, inside_temp_avg,
@@ -4917,13 +5110,39 @@ def get_monthly_efficiency(
     timezone: str = "Asia/Shanghai",
     months: int = 12,
 ) -> dict[str, Any]:
-    """Return rolling N-month energy efficiency aligned with get_temperature_efficiency().
-
-    Uses the exact same valid-drive criteria (distance > 0.5 km, rated range delta > 0.1 km for
-    Wh/km and range achievement %). Empty months within the window are preserved as zero buckets.
-    """
+    """Return rolling N-month energy efficiency aligned with get_temperature_efficiency()."""
     num_months = max(1, min(int(months), 60))
     efficiency = _get_car_efficiency(conn, car_id)
+    wm = _get_battery_watermark(conn, car_id)
+    cache_key = (
+        _get_db_cache_identity(conn),
+        int(car_id),
+        str(timezone),
+        num_months,
+        round(efficiency, 5),
+        wm[:3],
+    )
+    res, _ = _MONTHLY_EFF_CACHE.get_or_compute(
+        cache_key,
+        lambda: _compute_monthly_efficiency(
+            conn,
+            car_id=car_id,
+            timezone=timezone,
+            num_months=num_months,
+            efficiency=efficiency,
+        ),
+    )
+    return res
+
+
+def _compute_monthly_efficiency(
+    conn: sqlite3.Connection,
+    *,
+    car_id: int,
+    timezone: str,
+    num_months: int,
+    efficiency: float,
+) -> dict[str, Any]:
     rows = conn.execute(
         """
         SELECT start_date, distance, outside_temp_avg,
@@ -5440,70 +5659,128 @@ def get_footprint_tracks(
     min_lng = 180.0
     max_lng = -180.0
 
+    # Fast path: batch-read precomputed GCJ-02 track summaries from drive_track_summaries (1 SQL, 0 positions scan)
+    precomp_tracks: dict[int, list[list[float]]] = {}
+    if d_rows:
+        try:
+            d_ids = [int(dr["id"]) for dr in d_rows]
+            ph_t = ",".join("?" * len(d_ids))
+            t_rows = conn.execute(
+                f"""
+                SELECT drive_id, track_gcj_json
+                FROM drive_track_summaries
+                WHERE drive_id IN ({ph_t})
+                """,
+                d_ids,
+            ).fetchall()
+            for tr in t_rows:
+                raw_json = tr["track_gcj_json"]
+                if raw_json:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, list):
+                        precomp_tracks[int(tr["drive_id"])] = parsed
+        except sqlite3.OperationalError:
+            precomp_tracks = {}
+
     for dr in d_rows:
         if total_pts >= total_budget:
             break
-        raw_pts = conn.execute(
-            """
-            SELECT latitude, longitude
-            FROM positions
-            WHERE drive_id = ?
-              AND latitude IS NOT NULL AND longitude IS NOT NULL
-              AND ABS(latitude) > 0.01 AND ABS(longitude) > 0.01
-            ORDER BY date ASC
-            """,
-            (dr["id"],),
-        ).fetchall()
-        n = len(raw_pts)
-        if n < 2:
-            continue
-        # Fast pre-stride before Douglas-Peucker when a single drive has thousands of frames
-        if n > 240:
-            step = max(1, n // 180)
-            sampled = [(float(raw_pts[i]["latitude"]), float(raw_pts[i]["longitude"])) for i in range(0, n, step)]
-            last_p = (float(raw_pts[-1]["latitude"]), float(raw_pts[-1]["longitude"]))
-            if sampled[-1] != last_p:
-                sampled.append(last_p)
-        else:
-            sampled = [(float(r["latitude"]), float(r["longitude"])) for r in raw_pts]
-
-        simp = _douglas_peucker_simplify(sampled, dp_eps)
-        if len(simp) > per_drive_cap:
-            s_step = max(1, len(simp) // per_drive_cap)
-            capped = simp[::s_step]
-            if capped[-1] != simp[-1]:
-                capped.append(simp[-1])
-            simp = capped
-        if len(simp) < 2:
-            continue
-        rem = total_budget - total_pts
-        if len(simp) > rem:
-            if rem < 2:
-                break
-            r_step = max(1, len(simp) // rem)
-            clipped = simp[::r_step]
-            if clipped[-1] != simp[-1]:
-                clipped.append(simp[-1])
-            simp = clipped[:rem]
-
+        did = int(dr["id"])
         gcj_path: list[list[float]] = []
-        for w_lat, w_lng in simp:
-            g_lat, g_lng = wgs84_to_gcj02(w_lat, w_lng)
-            g_lat_r = round(g_lat, 5)
-            g_lng_r = round(g_lng, 5)
-            if g_lat_r < min_lat:
-                min_lat = g_lat_r
-            if g_lat_r > max_lat:
-                max_lat = g_lat_r
-            if g_lng_r < min_lng:
-                min_lng = g_lng_r
-            if g_lng_r > max_lng:
-                max_lng = g_lng_r
-            gcj_path.append([g_lat_r, g_lng_r])
+
+        if did in precomp_tracks:
+            cached_pts = precomp_tracks[did]
+            if len(cached_pts) < 2:
+                continue
+            pts_use = cached_pts
+            if len(pts_use) > per_drive_cap:
+                s_step = max(1, len(pts_use) // per_drive_cap)
+                capped = pts_use[::s_step]
+                if capped[-1] != pts_use[-1]:
+                    capped.append(pts_use[-1])
+                pts_use = capped
+            rem = total_budget - total_pts
+            if len(pts_use) > rem:
+                if rem < 2:
+                    break
+                r_step = max(1, len(pts_use) // rem)
+                clipped = pts_use[::r_step]
+                if clipped[-1] != pts_use[-1]:
+                    clipped.append(pts_use[-1])
+                pts_use = clipped[:rem]
+            for pt in pts_use:
+                g_lat_r = float(pt[0])
+                g_lng_r = float(pt[1])
+                if g_lat_r < min_lat:
+                    min_lat = g_lat_r
+                if g_lat_r > max_lat:
+                    max_lat = g_lat_r
+                if g_lng_r < min_lng:
+                    min_lng = g_lng_r
+                if g_lng_r > max_lng:
+                    max_lng = g_lng_r
+                gcj_path.append([g_lat_r, g_lng_r])
+        else:
+            raw_pts = conn.execute(
+                """
+                SELECT latitude, longitude
+                FROM positions
+                WHERE drive_id = ?
+                  AND latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND ABS(latitude) > 0.01 AND ABS(longitude) > 0.01
+                ORDER BY date ASC
+                """,
+                (did,),
+            ).fetchall()
+            n = len(raw_pts)
+            if n < 2:
+                continue
+            # Fast pre-stride before Douglas-Peucker when a single drive has thousands of frames
+            if n > 240:
+                step = max(1, n // 180)
+                sampled = [(float(raw_pts[i]["latitude"]), float(raw_pts[i]["longitude"])) for i in range(0, n, step)]
+                last_p = (float(raw_pts[-1]["latitude"]), float(raw_pts[-1]["longitude"]))
+                if sampled[-1] != last_p:
+                    sampled.append(last_p)
+            else:
+                sampled = [(float(r["latitude"]), float(r["longitude"])) for r in raw_pts]
+
+            simp = _douglas_peucker_simplify(sampled, dp_eps)
+            if len(simp) > per_drive_cap:
+                s_step = max(1, len(simp) // per_drive_cap)
+                capped = simp[::s_step]
+                if capped[-1] != simp[-1]:
+                    capped.append(simp[-1])
+                simp = capped
+            if len(simp) < 2:
+                continue
+            rem = total_budget - total_pts
+            if len(simp) > rem:
+                if rem < 2:
+                    break
+                r_step = max(1, len(simp) // rem)
+                clipped = simp[::r_step]
+                if clipped[-1] != simp[-1]:
+                    clipped.append(simp[-1])
+                simp = clipped[:rem]
+
+            for w_lat, w_lng in simp:
+                g_lat, g_lng = wgs84_to_gcj02(w_lat, w_lng)
+                g_lat_r = round(g_lat, 5)
+                g_lng_r = round(g_lng, 5)
+                if g_lat_r < min_lat:
+                    min_lat = g_lat_r
+                if g_lat_r > max_lat:
+                    max_lat = g_lat_r
+                if g_lng_r < min_lng:
+                    min_lng = g_lng_r
+                if g_lng_r > max_lng:
+                    max_lng = g_lng_r
+                gcj_path.append([g_lat_r, g_lng_r])
 
         tracks.append(
             {
-                "id": int(dr["id"]),
+                "id": did,
                 "d": round(float(dr["distance"] or 0.0), 1),
                 "p": gcj_path,
             }
@@ -5554,7 +5831,25 @@ def get_footprint_places(
 ) -> dict[str, Any]:
     """Top frequent destinations, visited cities, and district summary based on drives joined with addresses."""
     lim = max(1, min(int(limit), 100))
+    latest_id, latest_end = _footprint_cache_sig(conn, car_id=car_id)
+    d_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM drives WHERE car_id = ?", (car_id,)).fetchone()
+    d_cnt = int(d_cnt_row["cnt"] or 0) if d_cnt_row else 0
+    cache_key = (_get_db_cache_identity(conn), int(car_id), lim, timezone, d_cnt, latest_id, latest_end)
 
+    def _compute() -> dict[str, Any]:
+        return _compute_footprint_places(conn, car_id=car_id, lim=lim, timezone=timezone)
+
+    res, _ = _FOOTPRINT_PLACES_CACHE.get_or_compute(cache_key, _compute)
+    return res
+
+
+def _compute_footprint_places(
+    conn: sqlite3.Connection,
+    *,
+    car_id: int,
+    lim: int,
+    timezone: str,
+) -> dict[str, Any]:
     place_rows = conn.execute(
         """
         SELECT
@@ -10193,7 +10488,187 @@ def get_speed_efficiency(conn: sqlite3.Connection, car_id: int = 1) -> dict[str,
         round(efficiency, 5),
     )
 
+    def _try_precomputed_speed() -> dict[str, Any] | None:
+        from backend.energy_precompute import (
+            ENERGY_STATS_SCHEMA_VERSION,
+            compute_drive_energy_batch,
+            has_energy_stats_table,
+        )
+
+        if not has_energy_stats_table(conn) or fp["completed_drive_count"] <= 0:
+            return None
+        latest_end = _parse_utc(fp["latest_completed_end_date"])
+        if latest_end is None:
+            return None
+        start_str = (latest_end - timedelta(days=365)).strftime("%Y-%m-%d %H:%M:%S")
+        drv_in_win = conn.execute(
+            """
+            SELECT d.id, s.drive_id AS stat_id, s.has_speed_sample, s.speed_buckets_json
+            FROM drives d
+            LEFT JOIN drive_energy_stats s
+              ON s.drive_id = d.id AND s.schema_version >= ?
+            WHERE d.car_id = ?
+              AND d.end_date IS NOT NULL
+              AND d.start_date >= ?
+            """,
+            (ENERGY_STATS_SCHEMA_VERSION, car_id, start_str),
+        ).fetchall()
+        if not drv_in_win:
+            return None
+        missing_ids = [int(r["id"]) for r in drv_in_win if r["stat_id"] is None]
+        precomputed_cnt = len(drv_in_win) - len(missing_ids)
+        # Only use precomputed path once backfill/incremental stats are populated (and <=10 missing)
+        if precomputed_cnt == 0 or len(missing_ids) > 10:
+            return None
+
+        by_bucket: dict[str, dict[str, Any]] = {}
+        unique_drive_count = 0
+
+        def _merge_bmap(bmap: dict[str, Any] | None) -> None:
+            nonlocal unique_drive_count
+            if not bmap:
+                return
+            has_any = False
+            for bk, vals in bmap.items():
+                if not isinstance(vals, list) or len(vals) < 8:
+                    continue
+                s_cnt = int(vals[0] or 0)
+                if s_cnt <= 0:
+                    continue
+                has_any = True
+                acc = by_bucket.get(bk)
+                if acc is None:
+                    acc = {
+                        "sample_count": 0,
+                        "drive_count": 0,
+                        "neg_power_count": 0,
+                        "neg_power_sum": 0.0,
+                        "pos_power_sum": 0.0,
+                        "speed_sum": 0.0,
+                        "power_sum": 0.0,
+                        "min_wh_per_km": None,
+                        "max_wh_per_km": None,
+                    }
+                    by_bucket[bk] = acc
+                acc["sample_count"] += s_cnt
+                acc["drive_count"] += 1
+                acc["neg_power_count"] += int(vals[1] or 0)
+                acc["neg_power_sum"] += float(vals[2] or 0.0)
+                acc["pos_power_sum"] += float(vals[3] or 0.0)
+                acc["speed_sum"] += float(vals[4] or 0.0)
+                acc["power_sum"] += float(vals[5] or 0.0)
+                mn, mx = vals[6], vals[7]
+                if mn is not None:
+                    mn_f = float(mn)
+                    acc["min_wh_per_km"] = mn_f if acc["min_wh_per_km"] is None else min(acc["min_wh_per_km"], mn_f)
+                if mx is not None:
+                    mx_f = float(mx)
+                    acc["max_wh_per_km"] = mx_f if acc["max_wh_per_km"] is None else max(acc["max_wh_per_km"], mx_f)
+            if has_any:
+                unique_drive_count += 1
+
+        for r in drv_in_win:
+            if r["stat_id"] is None:
+                continue
+            raw_j = r["speed_buckets_json"]
+            if not raw_j or raw_j == "{}":
+                continue
+            try:
+                _merge_bmap(json.loads(raw_j))
+            except Exception:
+                continue
+
+        if missing_ids:
+            for row_t in compute_drive_energy_batch(conn, car_id, missing_ids):
+                try:
+                    _merge_bmap(json.loads(row_t[7]))
+                except Exception:
+                    continue
+
+        total_samples = sum(int(acc["sample_count"]) for acc in by_bucket.values())
+        if total_samples == 0:
+            return None
+
+        buckets: list[dict[str, Any]] = []
+        total_drives_set_approx = 0
+        for key, label, lo, hi in INSTANT_SPEED_BUCKETS:
+            acc = by_bucket.get(key)
+            if acc and int(acc["sample_count"]) > 0:
+                s_cnt = int(acc["sample_count"])
+                d_cnt = int(acc["drive_count"])
+                neg_cnt = int(acc["neg_power_count"])
+                neg_sum = float(acc["neg_power_sum"])
+                pos_sum = float(acc["pos_power_sum"])
+                regen_time_ratio_pct = round((neg_cnt * 100.0) / s_cnt, 1) if s_cnt > 0 else 0.0
+                regen_energy_ratio_pct = round((neg_sum * 100.0) / pos_sum, 1) if pos_sum > 0 else 0.0
+                low_sample = bool(d_cnt < 10 or s_cnt < 50)
+                total_drives_set_approx += d_cnt
+                avg_spd = float(acc["speed_sum"]) / s_cnt
+                avg_pwr = float(acc["power_sum"]) / s_cnt
+                raw_wh = (avg_pwr / avg_spd) * 1000.0 if avg_spd > 0 else None
+                avg_wh = round(max(40.0, min(600.0, raw_wh)), 1) if raw_wh is not None else None
+                min_wh = round(float(acc["min_wh_per_km"]), 1) if acc["min_wh_per_km"] is not None else avg_wh
+                max_wh = round(float(acc["max_wh_per_km"]), 1) if acc["max_wh_per_km"] is not None else avg_wh
+                buckets.append(
+                    {
+                        "bucket": key,
+                        "range": key,
+                        "label": label,
+                        "min_speed_kmh": lo,
+                        "max_speed_kmh": hi,
+                        "sample_count": s_cnt,
+                        "drive_count": d_cnt,
+                        "regen_ratio_pct": regen_time_ratio_pct,
+                        "regen_time_ratio_pct": regen_time_ratio_pct,
+                        "regen_energy_ratio_pct": regen_energy_ratio_pct,
+                        "low_sample": low_sample,
+                        "sampled": False,
+                        "avg_speed_kmh": round(avg_spd, 1),
+                        "avg_power_kw": round(avg_pwr, 2),
+                        "avg_wh_per_km": avg_wh,
+                        "min_wh_per_km": min_wh,
+                        "max_wh_per_km": max_wh,
+                    }
+                )
+            else:
+                buckets.append(
+                    {
+                        "bucket": key,
+                        "range": key,
+                        "label": label,
+                        "min_speed_kmh": lo,
+                        "max_speed_kmh": hi,
+                        "sample_count": 0,
+                        "drive_count": 0,
+                        "regen_ratio_pct": 0.0,
+                        "regen_time_ratio_pct": 0.0,
+                        "regen_energy_ratio_pct": 0.0,
+                        "low_sample": True,
+                        "sampled": False,
+                        "avg_speed_kmh": None,
+                        "avg_power_kw": None,
+                        "avg_wh_per_km": None,
+                        "min_wh_per_km": None,
+                        "max_wh_per_km": None,
+                    }
+                )
+        return {
+            "car_id": car_id,
+            "method": "precomputed_per_drive",
+            "sampling_step": 1,
+            "high_speed_unsampled": True,
+            "efficiency_kwh_per_km": efficiency,
+            "total_samples": total_samples,
+            "unique_drive_count": unique_drive_count,
+            "total_drives_analyzed": total_drives_set_approx,
+            "buckets": buckets,
+        }
+
     def _compute() -> dict[str, Any]:
+        pre_res = _try_precomputed_speed()
+        if pre_res is not None:
+            return pre_res
+
         cache_dir = _get_derived_cache_dir(conn)
         disk_path = (cache_dir / f".cache_speed_eff_c{int(car_id)}.json") if cache_dir else None
         disk_payload = _read_derived_json(disk_path)
@@ -10569,6 +11044,47 @@ def _load_or_build_regen_store(
     )
 
     def _compute() -> dict[str, Any]:
+        # 0. Fast path: read directly from precomputed drive_energy_stats table (zero positions scan)
+        from backend.energy_precompute import ENERGY_STATS_SCHEMA_VERSION, has_energy_stats_table
+
+        if has_energy_stats_table(conn) and fp["completed_drive_count"] > 0:
+            stat_rows = conn.execute(
+                """
+                SELECT d.id, s.drive_id AS stat_id, s.regen_metrics_json
+                FROM drives d
+                LEFT JOIN drive_energy_stats s
+                  ON s.drive_id = d.id AND s.schema_version >= ?
+                WHERE d.car_id = ? AND d.end_date IS NOT NULL
+                """,
+                (ENERGY_STATS_SCHEMA_VERSION, car_id),
+            ).fetchall()
+            missing_ids = [int(r["id"]) for r in stat_rows if r["stat_id"] is None]
+            precomputed_cnt = len(stat_rows) - len(missing_ids)
+            if stat_rows and precomputed_cnt > 0 and len(missing_ids) <= 10:
+                per_d: dict[int, list[float]] = {}
+                for r in stat_rows:
+                    if r["stat_id"] is None:
+                        continue
+                    raw_j = r["regen_metrics_json"]
+                    if not raw_j or raw_j == "[]":
+                        continue
+                    try:
+                        arr = json.loads(raw_j)
+                        if isinstance(arr, list) and len(arr) == 29:
+                            per_d[int(r["id"])] = [float(x) for x in arr]
+                    except Exception:
+                        continue
+                if missing_ids:
+                    per_d.update(_query_regen_per_drive_metrics(conn, car_id, step=1, drive_ids=missing_ids))
+                open_did = int(drv_pos_sig[0] or 0)
+                if open_did > 0:
+                    per_d.update(_query_regen_per_drive_metrics(conn, car_id, step=1, drive_ids=[open_did]))
+                return {
+                    "sampling_step": 1,
+                    "recent_30d_exact_cutoff": None,
+                    "per_drive": per_d,
+                }
+
         cache_dir = _get_derived_cache_dir(conn)
         disk_path = (cache_dir / f".cache_regen_drives_c{int(car_id)}.json") if cache_dir else None
         disk_payload = _read_derived_json(disk_path)

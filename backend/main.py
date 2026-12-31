@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 from urllib.parse import unquote
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend import analytics, ota_notes
+from backend import analytics, drive_audit, ota_notes
+from backend.energy_precompute import EnergyStatsBackfillWorker
 from backend.backup_manager import (
     BackupBusyError,
     BackupManager,
@@ -383,16 +384,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn.close()
         notifier = init_notifier(cfg.db_path, timezone_name=cfg.timezone)
         backup_mgr = BackupManager(cfg.db_path, notifier=notifier)
+        energy_worker = EnergyStatsBackfillWorker(cfg.db_path)
         collector = init_collector(cfg)
         await collector.start()
         await backup_mgr.start()
+        energy_worker.start()
         app.state.config = cfg
         app.state.jwt_secret = jwt_secret
         app.state.notifier = notifier
         app.state.backup_manager = backup_mgr
+        app.state.energy_worker = energy_worker
         try:
             yield
         finally:
+            energy_worker.stop()
             await backup_mgr.stop()
             await collector.stop()
             collector.close()
@@ -883,6 +888,82 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             hide_short=hide_short,
             timezone=_get_tz(conn),
         )
+
+    @app.get("/api/drives/audit")
+    def api_drive_audit(
+        days: int = Query(default=30, description="30 / 90 / 365 / 0(all)"),
+        car_id: int = Query(default=1, ge=1),
+        user: str = Depends(_require_user),
+        conn: Any = Depends(_get_db_conn),
+    ) -> dict[str, Any]:
+        if days not in (30, 90, 365, 0):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="days must be 30/90/365/0")
+        return analytics.get_drive_odometer_audit(conn, car_id=car_id, days=days, timezone=_get_tz(conn))
+
+    @app.post("/api/drives/audit/dismiss")
+    def api_drive_audit_dismiss(
+        payload: dict[str, Any] = Body(...),
+        admin: dict[str, Any] = Depends(_require_admin),
+        conn: Any = Depends(_get_db_conn),
+    ) -> dict[str, Any]:
+        try:
+            car_id = int(payload.get("car_id", 1))
+            issue_key = str(payload.get("issue_key") or "").strip()
+            issue_type = str(payload.get("issue_type") or "gap_before").strip()
+            drive_id = int(payload["drive_id"]) if payload.get("drive_id") is not None else None
+            prev_drive_id = int(payload["prev_drive_id"]) if payload.get("prev_drive_id") is not None else None
+            note = payload.get("note")
+            res = drive_audit.dismiss_issue(
+                conn,
+                car_id,
+                issue_key=issue_key,
+                issue_type=issue_type,
+                drive_id=drive_id,
+                prev_drive_id=prev_drive_id,
+                note=note,
+            )
+            return {"status": "ok", "dismissal": res}
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @app.delete("/api/drives/audit/dismiss")
+    def api_drive_audit_restore(
+        issue_key: str = Query(..., min_length=1),
+        car_id: int = Query(default=1, ge=1),
+        admin: dict[str, Any] = Depends(_require_admin),
+        conn: Any = Depends(_get_db_conn),
+    ) -> dict[str, Any]:
+        try:
+            removed = drive_audit.restore_issue(conn, car_id=car_id, issue_key=issue_key)
+            return {"status": "ok", "restored": removed, "issue_key": issue_key}
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @app.post("/api/drives/merge")
+    def api_drive_merge(
+        payload: dict[str, Any] = Body(...),
+        admin: dict[str, Any] = Depends(_require_admin),
+        conn: Any = Depends(_get_db_conn),
+    ) -> dict[str, Any]:
+        try:
+            car_id = int(payload.get("car_id", 1))
+            prev_drive_id = int(payload["prev_drive_id"])
+            next_drive_id = int(payload["next_drive_id"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="必须提供有效的 prev_drive_id 与 next_drive_id",
+            )
+        try:
+            res = drive_audit.merge_drives(
+                conn,
+                car_id=car_id,
+                prev_drive_id=prev_drive_id,
+                next_drive_id=next_drive_id,
+            )
+            return {"status": "ok", "result": res}
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     @app.get("/api/drives/{drive_id}")
     def api_drive_detail(

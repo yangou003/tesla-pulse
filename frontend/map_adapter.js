@@ -284,6 +284,7 @@ export class MapAdapter {
     container.innerHTML = '';
 
     let provider = this.resolveEffectiveProvider();
+    let lastError = null;
     try {
       if (provider === 'amap') {
         await ensureAmapSdk(this.config.amap_key, this.config.amap_security_code);
@@ -293,20 +294,53 @@ export class MapAdapter {
         await ensureLeafletSdk();
       }
     } catch (err) {
+      lastError = err;
       console.warn(`[MapAdapter] ${provider} failed, falling back to Leaflet:`, err);
       provider = 'leaflet';
-      await ensureLeafletSdk();
+      try {
+        await ensureLeafletSdk();
+      } catch (fallbackErr) {
+        lastError = fallbackErr;
+        const msg = String(fallbackErr?.message || err?.message || '地图 SDK 加载失败');
+        container.innerHTML = `<div class="empty-state"><strong>地图加载失败</strong>${msg.replace(/[<>]/g, '')}（请检查网络或「采集与设置」中的地图密钥配置）</div>`;
+        return null;
+      }
     }
 
     const center = options.center || [39.9042, 116.4074]; // Default WGS-84
     const zoom = options.zoom ?? 12;
-    const inst = new UnifiedMapInstance(container, provider, this.theme, center, zoom);
+    let inst;
+    try {
+      inst = new UnifiedMapInstance(container, provider, this.theme, center, zoom);
+    } catch (initErr) {
+      console.error(`[MapAdapter] ${provider} init failed:`, initErr);
+      if (provider !== 'leaflet') {
+        try {
+          await ensureLeafletSdk();
+          inst = new UnifiedMapInstance(container, 'leaflet', this.theme, center, zoom);
+        } catch (fallbackInitErr) {
+          const msg = String(fallbackInitErr?.message || initErr?.message || lastError?.message || '地图初始化失败');
+          container.innerHTML = `<div class="empty-state"><strong>地图初始化失败</strong>${msg.replace(/[<>]/g, '')}</div>`;
+          return null;
+        }
+      } else {
+        const msg = String(initErr?.message || '地图初始化失败');
+        container.innerHTML = `<div class="empty-state"><strong>地图初始化失败</strong>${msg.replace(/[<>]/g, '')}</div>`;
+        return null;
+      }
+    }
+
     this.activeInstances.add(inst);
     const origDestroy = inst.destroy.bind(inst);
     inst.destroy = () => {
       this.activeInstances.delete(inst);
       origDestroy();
     };
+    // Ensure proper WebGL / tile viewport sizing inside modals and newly revealed tabs
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => inst.resize());
+    }
+    setTimeout(() => inst.resize(), 180);
     return inst;
   }
 }

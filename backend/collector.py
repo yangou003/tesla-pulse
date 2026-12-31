@@ -40,6 +40,15 @@ except ImportError:  # pragma: no cover - optional in minimal local Python envs
 
 logger = logging.getLogger("tesla_pulse.collector")
 
+# Driving-state disconnect grace (tunnel / weak signal). Only applies while a drive is active.
+DRIVING_DISCONNECT_GRACE_SEC = 180.0
+DRIVING_GRACE_ONLINE_RETRY_SEC = 7.0   # light probe says "online": retry vehicle_data quickly
+DRIVING_GRACE_OFFLINE_PROBE_SEC = 12.0  # light probe says "offline": light probes only
+
+_NETWORK_ERRORS: tuple[type[BaseException], ...] = (asyncio.TimeoutError, ConnectionError, TimeoutError)
+if httpx is not None:  # pragma: no branch
+    _NETWORK_ERRORS = _NETWORK_ERRORS + (httpx.TransportError,)
+
 _SCHEME_HTTPS = "https"
 _SCHEME_WSS = "wss"
 
@@ -612,6 +621,9 @@ class TeslaCollector:
         online_poll_interval: float = 15.0,
         driving_poll_interval: float = 5.0,
         charging_poll_interval: float = 15.0,
+        driving_disconnect_grace: float = DRIVING_DISCONNECT_GRACE_SEC,
+        driving_grace_online_retry: float = DRIVING_GRACE_ONLINE_RETRY_SEC,
+        driving_grace_offline_probe: float = DRIVING_GRACE_OFFLINE_PROBE_SEC,
         max_buffer_size: int = 5000,
         stream_backoff_base: float = 2.0,
         stream_backoff_max: float = 60.0,
@@ -627,6 +639,12 @@ class TeslaCollector:
         self.online_poll_interval = max(0.05, float(online_poll_interval))
         self.driving_poll_interval = max(0.05, float(driving_poll_interval))
         self.charging_poll_interval = max(0.05, float(charging_poll_interval))
+        self.driving_disconnect_grace = max(0.0, float(driving_disconnect_grace))
+        self.driving_grace_online_retry = max(0.05, float(driving_grace_online_retry))
+        self.driving_grace_offline_probe = max(0.05, float(driving_grace_offline_probe))
+        # Driving disconnect grace tracking (monotonic seconds); None = not in grace
+        self._driving_disconnect_since: float | None = None
+        self._driving_grace_mode: str = "online"
         self.max_buffer_size = max(10, int(max_buffer_size))
         self.stream_backoff_base = max(0.01, float(stream_backoff_base))
         self.stream_backoff_max = max(self.stream_backoff_base, float(stream_backoff_max))
@@ -2402,6 +2420,7 @@ class TeslaCollector:
             "end_rated_range_km": pos.get("rated_battery_range_km"),
             "last_lat": pos.get("latitude"),
             "last_lng": pos.get("longitude"),
+            "last_date": now,
         }
 
     def _update_drive_metrics(self, pos: dict[str, Any]) -> None:
@@ -2430,17 +2449,21 @@ class TeslaCollector:
             d["last_lat"] = pos["latitude"]
         if pos.get("longitude") is not None:
             d["last_lng"] = pos["longitude"]
+        if pos.get("date"):
+            d["last_date"] = pos["date"]
 
-    async def _finish_drive(self, pos: dict[str, Any] | None = None) -> None:
+    async def _finish_drive(self, pos: dict[str, Any] | None = None, *, use_last_frame: bool = False) -> None:
         if not self._active_drive:
+            self._driving_disconnect_since = None
             return
+        self._driving_disconnect_since = None
         if pos is not None:
             self._update_drive_metrics(pos)
         await self.flush_positions()
 
         d = self._active_drive
         self._active_drive = None
-        end_iso = (pos.get("date") if pos else None) or _utc_now_iso()
+        end_iso = (pos.get("date") if pos else None) or (d.get("last_date") if use_last_frame else None) or _utc_now_iso()
         duration_min = _duration_minutes(d["start_date"], end_iso)
         distance = None
         if d.get("start_km") is not None and d.get("end_km") is not None:
@@ -2536,15 +2559,148 @@ class TeslaCollector:
                     ),
                 )
                 self._conn.commit()
+        try:
+            from backend.energy_precompute import upsert_drive_energy_stats
+
+            upsert_drive_energy_stats(self._conn, self._car_id, [int(d["id"])])
+        except Exception as exc:  # pragma: no cover - precompute must never break the collector
+            logger.debug("drive energy stats precompute ignored error: %s", exc)
+        audit_hint: str | None = None
+        try:
+            audit_hint = self._run_drive_odometer_audit(d, distance)
+        except Exception as exc:  # pragma: no cover - audit must never break the collector
+            logger.debug("drive odometer audit ignored error: %s", exc)
         if (distance or 0.0) >= 0.2 or duration_min >= 1:
-            self._emit_notify(
-                "on_drive_finished",
-                distance_km=distance,
-                duration_min=duration_min,
-                start_rated_km=d.get("start_rated_range_km"),
-                end_rated_km=d.get("end_rated_range_km"),
-                end_battery_level=(pos.get("battery_level") if pos else self._last_battery_level),
+            notify_kwargs: dict[str, Any] = {
+                "distance_km": distance,
+                "duration_min": duration_min,
+                "start_rated_km": d.get("start_rated_range_km"),
+                "end_rated_km": d.get("end_rated_range_km"),
+                "end_battery_level": (pos.get("battery_level") if pos else self._last_battery_level),
+            }
+            if audit_hint:
+                notify_kwargs["audit_hint"] = audit_hint
+            self._emit_notify("on_drive_finished", **notify_kwargs)
+
+    def _run_drive_odometer_audit(self, d: Mapping[str, Any], distance: float | None) -> str | None:
+        """Live self-check after a drive is persisted: log + hint when a gap/deviation >= 0.5 km.
+
+        Read-only: one indexed ``drives`` point lookup, never touches ``positions``.
+        """
+        from backend import drive_audit
+
+        res = drive_audit.finish_check(
+            self._conn, self._car_id, int(d["id"]), d.get("start_km"), d.get("end_km"), distance
+        )
+        if not res.get("alert"):
+            return None
+        gap = res.get("gap_before_km") or 0.0
+        diff = res.get("odo_diff_km") or 0.0
+        parts: list[str] = []
+        total = 0.0
+        if res.get("has_gap_before") and gap >= drive_audit.AUDIT_ALERT_KM:
+            parts.append(f"行程前漏计 +{gap:.2f} km")
+            total += gap
+        if res.get("has_odo_diff") and abs(diff) >= drive_audit.AUDIT_ALERT_KM:
+            parts.append(f"单程表显偏差 {diff:+.2f} km")
+            total += abs(diff)
+        self._log_event(
+            "WARNING",
+            "drive_odometer_audit",
+            "里程审计：起 {} km → 止 {} km，本程记录 {} km；{}".format(
+                d.get("start_km"), d.get("end_km"), distance, "，".join(parts) or "存在偏差"
+            ),
+            meta={
+                "drive_id": int(d["id"]),
+                "start_km": d.get("start_km"),
+                "end_km": d.get("end_km"),
+                "recorded_km": distance,
+                "prev_end_km": res.get("prev_end_km"),
+                "gap_before_km": res.get("gap_before_km"),
+                "odo_diff_km": res.get("odo_diff_km"),
+            },
+        )
+        return f"⚠️ 里程审计：本程前/内存在 +{total:.1f} km 未记录里程"
+
+    async def _probe_light_state(self) -> str:
+        """Non-waking light probe; returns online/asleep/offline/unknown. Re-raises rate-limit/auth errors."""
+        try:
+            probe = await self._fetch_vehicle_list_item()
+        except (RateLimitError, TokenInvalidError):
+            raise
+        except Exception:
+            return "unknown"
+        if probe is None:
+            return "unknown"
+        st = str(probe.get("state") or "offline").strip().lower()
+        return st if st in ("online", "asleep", "offline") else "unknown"
+
+    async def _driving_disconnect_decide(self, probe_state: str, reason: str) -> float | None:
+        """Decide how to treat a driving-state disconnect (HTTP 408 / network error).
+
+        Returns the next poll wait (stay in grace, keep the drive open) or ``None`` when the
+        drive must be finalized (asleep / grace exhausted).
+        """
+        now_m = time.monotonic()
+        if self._driving_disconnect_since is None:
+            self._driving_disconnect_since = now_m
+            self._log_event(
+                "WARNING",
+                "driving_disconnect_grace",
+                f"行驶中遥测中断（{reason}），轻检={probe_state}，进入 {int(self.driving_disconnect_grace)}s 宽限，保持当前行程开启",
+                meta={"probe_state": probe_state, "reason": reason},
             )
+        elapsed = now_m - self._driving_disconnect_since
+        if probe_state == "asleep":
+            return None
+        if elapsed >= self.driving_disconnect_grace:
+            return None
+        if probe_state == "online":
+            self._driving_grace_mode = "online"
+            await self._start_streaming()
+            return self.driving_grace_online_retry
+        # offline / unknown: light probes only, never vehicle_data
+        self._driving_grace_mode = "offline"
+        return self.driving_grace_offline_probe
+
+    async def _driving_grace_prepoll(self) -> float | None:
+        """While in offline-grace, probe with the light endpoint only. ``None`` = proceed to vehicle_data."""
+        if (
+            self._driving_disconnect_since is None
+            or self._driving_grace_mode != "offline"
+            or self._active_drive is None
+        ):
+            return None
+        p_state = await self._probe_light_state()
+        if p_state == "online":
+            self._driving_grace_mode = "online"
+            self._log_event("INFO", "driving_disconnect_probe_online", "宽限期内轻检恢复 online，拉取一次 vehicle_data")
+            return None
+        wait = await self._driving_disconnect_decide(p_state, "offline_grace_probe")
+        if wait is not None:
+            return wait
+        await self._finalize_driving_disconnect(p_state)
+        return self.asleep_poll_interval
+
+    async def _finalize_driving_disconnect(self, probe_state: str) -> None:
+        """Grace exhausted / asleep: close the drive on the last valid frame and fall back to normal state machine."""
+        await self._stop_streaming()
+        await self._finish_drive(use_last_frame=True)
+        await self._finish_charge()
+        self._pending_external_wake = None
+        self._close_active_external_wake(end_time=_utc_now_iso(), reason=f"driving_disconnect_{probe_state}")
+        self._idle_started_at = None
+        self._idle_seconds = 0.0
+        self._sleep_wait_started_mono = None
+        self._sleep_wait_started_iso = None
+        self._last_block_reasons = ()
+        self._last_error = None
+        if probe_state == "online":
+            self._record_state_transition("online", reason="driving disconnect grace expired, probe online")
+        elif probe_state == "asleep":
+            self._record_state_transition("asleep", reason="driving disconnect: light probe asleep")
+        else:
+            self._record_state_transition("offline", reason="driving disconnect grace expired")
 
     async def _start_charge(self, vdata: Mapping[str, Any], pos: dict[str, Any]) -> None:
         now = pos["date"]
@@ -3211,9 +3367,31 @@ class TeslaCollector:
             return self.online_poll_interval
 
         # 2. Active states (online / driving / charging / updating): poll vehicle_data
+        in_drive_grace = self._state == "driving" and self._active_drive is not None
+        if in_drive_grace:
+            grace_wait = await self._driving_grace_prepoll()
+            if grace_wait is not None:
+                return grace_wait
         try:
             vdata = await self._fetch_vehicle_data()
+        except _NETWORK_ERRORS as exc:
+            if not in_drive_grace:
+                raise
+            p_state = await self._probe_light_state()
+            wait = await self._driving_disconnect_decide(p_state, f"network:{type(exc).__name__}")
+            if wait is not None:
+                return wait
+            await self._finalize_driving_disconnect(p_state)
+            return self.asleep_poll_interval if p_state != "online" else self.online_poll_interval
         except VehicleUnavailableError:
+            if in_drive_grace:
+                # Driving-state HTTP 408: never close the drive immediately (tunnel / weak signal).
+                p_state = await self._probe_light_state()
+                wait = await self._driving_disconnect_decide(p_state, "http_408")
+                if wait is not None:
+                    return wait
+                await self._finalize_driving_disconnect(p_state)
+                return self.asleep_poll_interval if p_state != "online" else self.online_poll_interval
             # HTTP 408 means car entered sleep or went offline — confirm via light probe, NOT an error!
             confirmed_state = "offline"
             try:
@@ -3262,6 +3440,16 @@ class TeslaCollector:
                 reason="vehicle_data HTTP 408 confirmed via light probe",
             )
             return self.asleep_poll_interval
+        if self._driving_disconnect_since is not None:
+            lost_s = time.monotonic() - self._driving_disconnect_since
+            self._driving_disconnect_since = None
+            self._driving_grace_mode = "online"
+            self._log_event(
+                "INFO",
+                "driving_disconnect_recovered",
+                f"行驶中遥测在宽限期内恢复（中断约 {lost_s:.0f}s），无缝续接/收尾当前行程",
+                meta={"lost_sec": round(lost_s, 1)},
+            )
         top_state = str(vdata.get("state") or "online").strip().lower()
         if top_state in ("asleep", "offline"):
             await self._stop_streaming()

@@ -1347,6 +1347,7 @@ class WebPushNotifier:
         end_rated_km: float | None = None,
         end_battery_level: float | None = None,
         efficiency_kwh_per_km: float = 0.153,
+        audit_hint: str | None = None,
     ) -> str:
         try:
             dist = float(distance_km or 0.0)
@@ -1364,6 +1365,8 @@ class WebPushNotifier:
                         parts.append(f"达成率 {ach_pct:.0f}%")
             if end_battery_level is not None:
                 parts.append(f"剩余 {_fmt_soc(end_battery_level)}")
+            if audit_hint:
+                parts.append(str(audit_hint))
             return self.dispatch_event(
                 rule_key="drive_finished",
                 title="行程结束简报",
