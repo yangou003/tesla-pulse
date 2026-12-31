@@ -8,6 +8,11 @@ on:
       - "v*"
   workflow_dispatch:
 
+# === 新增这 3 行：同仓库构建任务自动排队，避免连推 main 和 tag 时撞层 ===
+concurrency:
+  group: docker-publish-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
