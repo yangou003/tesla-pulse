@@ -1,7 +1,7 @@
 /* Tesla Pulse — Minimal Network-First Service Worker + Hardened iOS Web Push Listener */
 'use strict';
 
-const SW_VERSION = 'v20261230a';
+const SW_VERSION = 'v20261231a';
 const CACHE_NAME = `tesla-pulse-${SW_VERSION}`;
 
 const OFFLINE_HTML = [

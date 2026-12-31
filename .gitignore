@@ -18,6 +18,7 @@ data/
 *.dump
 push_config.json
 backup_config.json
+.cache_*.json
 
 # Local private docs, comparisons & task artifacts
 HANDOFF.md

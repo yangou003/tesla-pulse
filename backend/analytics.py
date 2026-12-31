@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 _UTC = timezone.utc
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from backend.database import DB_THREAD_LOCK, get_conn, get_setting
 from backend.geo import calc_tou_cost, haversine_m, match_geofence, wgs84_to_gcj02
@@ -40,15 +41,27 @@ TEMP_BUCKETS: tuple[tuple[str, float | None, float | None], ...] = (
 # ---------------------------------------------------------------------------
 
 
+_TZ_CACHE: dict[str, Any] = {}
+_FRAC_SEC_RE = re.compile(r"\.(\d+)(?=$|[+-]\d{2}:\d{2})")
+
+
 def _get_tz(tz_name: str = "Asia/Shanghai") -> Any:
+    cached = _TZ_CACHE.get(tz_name)
+    if cached is not None:
+        return cached
+    tz_obj: Any = None
     if ZoneInfo is not None:
         try:
-            return ZoneInfo(tz_name)
+            tz_obj = ZoneInfo(tz_name)
         except Exception:
-            pass
-    if tz_name == "Asia/Shanghai":
-        return timezone(timedelta(hours=8))
-    return timezone.utc
+            tz_obj = None
+    if tz_obj is None:
+        if tz_name == "Asia/Shanghai":
+            tz_obj = timezone(timedelta(hours=8))
+        else:
+            tz_obj = _UTC
+    _TZ_CACHE[tz_name] = tz_obj
+    return tz_obj
 
 
 def _tz_offset_hours(tz_name: str = "Asia/Shanghai") -> int:
@@ -67,23 +80,26 @@ def _tz_modifier(tz_name: str = "Asia/Shanghai") -> str:
 def _parse_utc(ts: str | None) -> datetime | None:
     if not ts:
         return None
-    cleaned = str(ts).strip()
+    cleaned = ts.strip() if isinstance(ts, str) else str(ts).strip()
     if not cleaned:
         return None
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    # Normalize variable-length fractional seconds (.2 / .27 / .1234567) for Python < 3.11
-    cleaned = re.sub(
-        r"\.(\d+)(?=$|[+-]\d{2}:\d{2})",
-        lambda m: "." + (m.group(1)[:6].ljust(6, "0")),
-        cleaned,
-    )
     try:
-        dt = datetime.fromisoformat(cleaned)
+        if cleaned.endswith("Z"):
+            dt = datetime.fromisoformat(cleaned[:-1] + "+00:00")
+        else:
+            dt = datetime.fromisoformat(cleaned)
     except ValueError:
-        return None
+        s = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        s = _FRAC_SEC_RE.sub(
+            lambda m: "." + (m.group(1)[:6].ljust(6, "0")),
+            s,
+        )
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return dt.replace(tzinfo=_UTC)
     return dt
 
 
@@ -92,6 +108,170 @@ def _to_local_iso(ts: str | None, tz_name: str = "Asia/Shanghai") -> str | None:
     if dt is None:
         return None
     return dt.astimezone(_get_tz(tz_name)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class _SingleflightCache:
+    """Thread-safe bounded in-memory cache with per-key singleflight locking.
+
+    Concurrent callers requesting the same uncached key serialize on a per-key lock
+    so the compute function runs exactly once while unrelated keys run in parallel.
+    """
+
+    def __init__(self, max_items: int = 64) -> None:
+        self._max_items = max(1, int(max_items))
+        self._cache: dict[tuple[Any, ...], Any] = {}
+        self._meta_lock = threading.Lock()
+        self._inflight: dict[tuple[Any, ...], list[Any]] = {}
+
+    def get_or_compute(
+        self,
+        key: tuple[Any, ...],
+        compute_fn: Callable[[], Any],
+    ) -> tuple[Any, bool]:
+        with self._meta_lock:
+            if key in self._cache:
+                return self._cache[key], True
+            entry = self._inflight.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._inflight[key] = entry
+            entry[1] += 1
+            key_lock: threading.Lock = entry[0]
+
+        try:
+            with key_lock:
+                with self._meta_lock:
+                    if key in self._cache:
+                        return self._cache[key], True
+                value = compute_fn()
+                with self._meta_lock:
+                    if len(self._cache) >= self._max_items and key not in self._cache:
+                        self._cache.pop(next(iter(self._cache)), None)
+                    self._cache[key] = value
+                return value, False
+        finally:
+            with self._meta_lock:
+                cur = self._inflight.get(key)
+                if cur is not None:
+                    cur[1] -= 1
+                    if cur[1] <= 0:
+                        self._inflight.pop(key, None)
+
+    def clear(self) -> None:
+        with self._meta_lock:
+            self._cache.clear()
+
+
+_PARKED_DRAIN_CACHE = _SingleflightCache(max_items=32)
+_SOC_COMPARISON_CACHE = _SingleflightCache(max_items=32)
+_SPEED_EFF_CACHE = _SingleflightCache(max_items=16)
+_REGEN_STORE_CACHE = _SingleflightCache(max_items=16)
+
+
+def _get_derived_cache_dir(conn: sqlite3.Connection) -> Path | None:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            name = r[1] if isinstance(r, tuple) else r["name"]
+            db_file = r[2] if isinstance(r, tuple) else r["file"]
+            if name == "main" and db_file and str(db_file) != ":memory:":
+                p = Path(str(db_file)).parent
+                if p.exists() and p.is_dir():
+                    return p
+    except Exception:
+        pass
+    return None
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> bool:
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return False
+
+
+def _read_derived_json(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        if not path.exists():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def _get_completed_drives_fingerprint(
+    conn: sqlite3.Connection,
+    car_id: int,
+) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt,
+               MIN(id) AS min_id,
+               MAX(id) AS max_id,
+               MAX(end_date) AS max_end
+        FROM drives
+        WHERE car_id = ? AND end_date IS NOT NULL
+        """,
+        (car_id,),
+    ).fetchone()
+    return {
+        "car_id": int(car_id),
+        "completed_drive_count": int(row["cnt"] or 0) if row else 0,
+        "min_completed_drive_id": int(row["min_id"] or 0) if row else 0,
+        "max_completed_drive_id": int(row["max_id"] or 0) if row else 0,
+        "latest_completed_end_date": str(row["max_end"] or "") if row else "",
+    }
+
+
+def _get_latest_drive_pos_sig(
+    conn: sqlite3.Connection,
+    car_id: int,
+    max_completed_drive_id: int,
+) -> tuple[int, int, str]:
+    """O(log N) signature of driving telemetry (ignores parked drive_id IS NULL rows)."""
+    open_row = conn.execute(
+        "SELECT MAX(id) AS oid FROM drives WHERE car_id = ? AND end_date IS NULL",
+        (car_id,),
+    ).fetchone()
+    open_drive_id = int(open_row["oid"] or 0) if open_row else 0
+    probe_did = max(open_drive_id, int(max_completed_drive_id))
+    if probe_did <= 0:
+        return (0, 0, "")
+    pos_row = conn.execute(
+        """
+        SELECT id, date
+        FROM positions
+        WHERE drive_id = ?
+        ORDER BY date DESC, id DESC
+        LIMIT 1
+        """,
+        (probe_did,),
+    ).fetchone()
+    if pos_row is None:
+        return (open_drive_id, 0, "")
+    return (open_drive_id, int(pos_row["id"] or 0), str(pos_row["date"] or ""))
+
+
+def _clear_analytics_caches() -> None:
+    _PARKED_DRAIN_CACHE.clear()
+    _SOC_COMPARISON_CACHE.clear()
+    _SPEED_EFF_CACHE.clear()
+    _REGEN_STORE_CACHE.clear()
+    _clear_regen_savings_cache()
 
 
 def _with_gcj02(lat: float | None, lng: float | None) -> dict[str, float | None]:
@@ -4418,7 +4598,8 @@ def get_soc_comparison(
 ) -> dict[str, Any]:
     """Compare battery_level vs usable_battery_level (cold snowflake lock diff) over the past N days.
 
-    Aggregates positions hourly via idx_positions_car_date and merges charge telemetry points.
+    Filters to aligned frames with non-null ``usable_battery_level`` via ``idx_positions_car_date``
+    (avoiding Streaming-only frame skew and temp B-tree GROUP BY) and merges charge telemetry points.
     """
     num_days = max(1, min(int(days), 90))
 
@@ -4438,10 +4619,12 @@ def get_soc_comparison(
         (car_id,),
     ).fetchone()
 
+    max_pos_str = str(max_pos["date"]) if (max_pos is not None and max_pos["date"]) else ""
+    max_chg_str = str(max_chg["date"]) if (max_chg is not None and max_chg["date"]) else ""
     candidates = [
-        _parse_utc(r["date"])
-        for r in (max_pos, max_chg)
-        if r is not None and r["date"]
+        _parse_utc(ts)
+        for ts in (max_pos_str, max_chg_str)
+        if ts
     ]
     valid_cands = [dt for dt in candidates if dt is not None]
     if not valid_cands:
@@ -4451,104 +4634,139 @@ def get_soc_comparison(
             "points": [],
         }
 
-    end_dt = max(valid_cands)
-    start_dt = end_dt - timedelta(days=num_days)
-    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+    cache_key = (
+        _get_db_cache_identity(conn),
+        int(car_id),
+        num_days,
+        str(timezone),
+        max_pos_str,
+        max_chg_str,
+    )
 
-    # Hourly aggregation on positions via idx_positions_car_date
-    # Filter out isolated Streaming-only hours where usable_battery_level is completely NULL
-    pos_rows = conn.execute(
-        """
-        SELECT
-            strftime('%Y-%m-%d %H:00:00', date) AS bucket_ts,
-            AVG(battery_level) AS battery_level,
-            AVG(usable_battery_level) AS usable_battery_level,
-            AVG(outside_temp) AS outside_temp
-        FROM positions
-        WHERE car_id = ?
-          AND date >= ?
-          AND battery_level IS NOT NULL
-        GROUP BY bucket_ts
-        HAVING COUNT(usable_battery_level) > 0
-        ORDER BY bucket_ts ASC
-        """,
-        (car_id, start_str),
-    ).fetchall()
+    def _compute() -> dict[str, Any]:
+        end_dt = max(valid_cands)
+        start_dt = end_dt - timedelta(days=num_days)
+        start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Also pull hourly charge points in the same window
-    chg_rows = conn.execute(
-        """
-        SELECT
-            strftime('%Y-%m-%d %H:00:00', c.date) AS bucket_ts,
-            AVG(c.battery_level) AS battery_level,
-            AVG(c.usable_battery_level) AS usable_battery_level,
-            AVG(c.outside_temp) AS outside_temp
-        FROM charges c
-        INNER JOIN charging_processes cp ON c.charging_process_id = cp.id
-        WHERE cp.car_id = ?
-          AND c.date >= ?
-          AND c.battery_level IS NOT NULL
-        GROUP BY bucket_ts
-        ORDER BY bucket_ts ASC
-        """,
-        (car_id, start_str),
-    ).fetchall()
+        # Stream aligned frames in index order via idx_positions_car_date (no temp B-tree GROUP BY)
+        cur = conn.execute(
+            """
+            SELECT date, battery_level, usable_battery_level, outside_temp
+            FROM positions
+            WHERE car_id = ?
+              AND date >= ?
+              AND battery_level IS NOT NULL
+              AND usable_battery_level IS NOT NULL
+            ORDER BY date ASC
+            """,
+            (car_id, start_str),
+        )
 
-    merged: dict[str, dict[str, Any]] = {}
-    for r in pos_rows:
-        ts = r["bucket_ts"]
-        if not ts:
-            continue
-        merged[ts] = {
-            "ts": ts,
-            "battery_level": round(float(r["battery_level"]), 1) if r["battery_level"] is not None else None,
-            "usable_battery_level": round(float(r["usable_battery_level"]), 1)
-            if r["usable_battery_level"] is not None
-            else None,
-            "outside_temp": round(float(r["outside_temp"]), 1) if r["outside_temp"] is not None else None,
+        merged: dict[str, dict[str, Any]] = {}
+        cur_bucket: str | None = None
+        bl_sum = 0.0
+        ul_sum = 0.0
+        cnt = 0
+        ot_sum = 0.0
+        ot_cnt = 0
+
+        def _flush_bucket() -> None:
+            if cur_bucket is not None and cnt > 0:
+                merged[cur_bucket] = {
+                    "ts": cur_bucket,
+                    "battery_level": round(bl_sum / cnt, 1),
+                    "usable_battery_level": round(ul_sum / cnt, 1),
+                    "outside_temp": round(ot_sum / ot_cnt, 1) if ot_cnt > 0 else None,
+                }
+
+        for r in cur:
+            ds = r[0]
+            if not ds or len(ds) < 13:
+                continue
+            b_ts = ds[:13].replace("T", " ") + ":00:00"
+            if b_ts != cur_bucket:
+                _flush_bucket()
+                cur_bucket = b_ts
+                bl_sum = 0.0
+                ul_sum = 0.0
+                cnt = 0
+                ot_sum = 0.0
+                ot_cnt = 0
+            bl_sum += float(r[1])
+            ul_sum += float(r[2])
+            cnt += 1
+            if r[3] is not None:
+                ot_sum += float(r[3])
+                ot_cnt += 1
+        _flush_bucket()
+
+        # Also pull hourly charge points in the same window
+        chg_rows = conn.execute(
+            """
+            SELECT
+                strftime('%Y-%m-%d %H:00:00', c.date) AS bucket_ts,
+                AVG(c.battery_level) AS battery_level,
+                AVG(c.usable_battery_level) AS usable_battery_level,
+                AVG(c.outside_temp) AS outside_temp
+            FROM charges c
+            INNER JOIN charging_processes cp ON c.charging_process_id = cp.id
+            WHERE cp.car_id = ?
+              AND c.date >= ?
+              AND c.battery_level IS NOT NULL
+            GROUP BY bucket_ts
+            ORDER BY bucket_ts ASC
+            """,
+            (car_id, start_str),
+        ).fetchall()
+
+        for r in chg_rows:
+            ts = r["bucket_ts"]
+            if not ts:
+                continue
+            if ts not in merged:
+                merged[ts] = {
+                    "ts": ts,
+                    "battery_level": round(float(r["battery_level"]), 1) if r["battery_level"] is not None else None,
+                    "usable_battery_level": round(float(r["usable_battery_level"]), 1)
+                    if r["usable_battery_level"] is not None
+                    else None,
+                    "outside_temp": round(float(r["outside_temp"]), 1) if r["outside_temp"] is not None else None,
+                }
+            elif merged[ts]["usable_battery_level"] is None and r["usable_battery_level"] is not None:
+                merged[ts]["usable_battery_level"] = round(float(r["usable_battery_level"]), 1)
+
+        tz_obj = _get_tz(timezone)
+        points: list[dict[str, Any]] = []
+        for ts in sorted(merged.keys()):
+            item = merged[ts]
+            bat = item["battery_level"]
+            usable = item["usable_battery_level"]
+            lock_diff = (
+                round(max(0.0, bat - usable), 1)
+                if (bat is not None and usable is not None)
+                else None
+            )
+            dt_obj = _parse_utc(ts)
+            ts_local = dt_obj.astimezone(tz_obj).strftime("%Y-%m-%d %H:%M:%S") if dt_obj is not None else None
+            points.append(
+                {
+                    "ts": ts,
+                    "ts_local": ts_local,
+                    "battery_level": bat,
+                    "usable_battery_level": usable,
+                    "lock_diff": lock_diff,
+                    "outside_temp": item["outside_temp"],
+                }
+            )
+
+        return {
+            "car_id": car_id,
+            "days": num_days,
+            "points": points,
         }
-    for r in chg_rows:
-        ts = r["bucket_ts"]
-        if not ts:
-            continue
-        if ts not in merged:
-            merged[ts] = {
-                "ts": ts,
-                "battery_level": round(float(r["battery_level"]), 1) if r["battery_level"] is not None else None,
-                "usable_battery_level": round(float(r["usable_battery_level"]), 1)
-                if r["usable_battery_level"] is not None
-                else None,
-                "outside_temp": round(float(r["outside_temp"]), 1) if r["outside_temp"] is not None else None,
-            }
-        elif merged[ts]["usable_battery_level"] is None and r["usable_battery_level"] is not None:
-            merged[ts]["usable_battery_level"] = round(float(r["usable_battery_level"]), 1)
 
-    points: list[dict[str, Any]] = []
-    for ts in sorted(merged.keys()):
-        item = merged[ts]
-        bat = item["battery_level"]
-        usable = item["usable_battery_level"]
-        lock_diff = (
-            round(max(0.0, bat - usable), 1)
-            if (bat is not None and usable is not None)
-            else None
-        )
-        points.append(
-            {
-                "ts": ts,
-                "ts_local": _to_local_iso(ts, timezone),
-                "battery_level": bat,
-                "usable_battery_level": usable,
-                "lock_diff": lock_diff,
-                "outside_temp": item["outside_temp"],
-            }
-        )
-
-    return {
-        "car_id": car_id,
-        "days": num_days,
-        "points": points,
-    }
+    result, _ = _SOC_COMPARISON_CACHE.get_or_compute(cache_key, _compute)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -5507,6 +5725,41 @@ DRAIN_BREAKDOWN_META: tuple[tuple[str, str, bool], ...] = (
 )
 
 
+def _prefetch_positions_by_ids(
+    conn: sqlite3.Connection,
+    pos_ids: Sequence[int],
+    chunk_size: int = 500,
+) -> dict[int, dict[str, Any]]:
+    """Batch-fetch position snapshots by primary key in chunks to eliminate N+1 queries."""
+    unique_ids = sorted({int(pid) for pid in pos_ids if pid is not None})
+    if not unique_ids:
+        return {}
+    select_cols = (
+        "id, date, battery_level, usable_battery_level, rated_battery_range_km, "
+        "ideal_battery_range_km, outside_temp, inside_temp, is_climate_on, battery_heater_on"
+    )
+    fallback_cols = (
+        "id, date, battery_level, usable_battery_level, rated_battery_range_km, "
+        "outside_temp, is_climate_on, battery_heater_on"
+    )
+    out: dict[int, dict[str, Any]] = {}
+    use_fallback = False
+    for i in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[i : i + chunk_size]
+        ph = ",".join("?" * len(chunk))
+        cols = fallback_cols if use_fallback else select_cols
+        try:
+            rows = conn.execute(f"SELECT {cols} FROM positions WHERE id IN ({ph})", chunk).fetchall()
+        except sqlite3.OperationalError:
+            use_fallback = True
+            rows = conn.execute(f"SELECT {fallback_cols} FROM positions WHERE id IN ({ph})", chunk).fetchall()
+        for r in rows:
+            d = dict(r)
+            pid = int(d.pop("id"))
+            out[pid] = d
+    return out
+
+
 def _lookup_pos_snapshot(
     conn: sqlite3.Connection,
     car_id: int,
@@ -5516,6 +5769,7 @@ def _lookup_pos_snapshot(
     *,
     bound_min_ts: str | None = None,
     bound_max_ts: str | None = None,
+    prefetched: Mapping[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Fast indexed lookup of battery/usable/range/temp/climate snapshot with ±120s Streaming-frame backfill.
 
@@ -5542,7 +5796,10 @@ def _lookup_pos_snapshot(
 
     base: dict[str, Any] | None = None
     if position_id is not None:
-        base = _query_one("SELECT {cols} FROM positions WHERE id = ?", (position_id,))
+        if prefetched is not None and int(position_id) in prefetched:
+            base = dict(prefetched[int(position_id)])
+        else:
+            base = _query_one("SELECT {cols} FROM positions WHERE id = ?", (position_id,))
 
     if base is None and ts:
         if direction == "before":
@@ -5674,6 +5931,35 @@ def _parse_block_reasons(raw: Any) -> list[str]:
     return []
 
 
+def _parked_drain_version_sig(conn: sqlite3.Connection, car_id: int) -> tuple[Any, ...]:
+    d_row = conn.execute(
+        "SELECT COUNT(*) AS c, MAX(id) AS m, MAX(end_date) AS e FROM drives WHERE car_id = ?",
+        (car_id,),
+    ).fetchone()
+    c_row = conn.execute(
+        "SELECT COUNT(*) AS c, MAX(id) AS m, MAX(end_date) AS e FROM charging_processes WHERE car_id = ?",
+        (car_id,),
+    ).fetchone()
+    s_row = conn.execute(
+        "SELECT COUNT(*) AS c, MAX(id) AS m, MAX(end_date) AS e FROM states WHERE car_id = ?",
+        (car_id,),
+    ).fetchone()
+    try:
+        w_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(id) AS m FROM wake_audit_events WHERE car_id = ?",
+            (car_id,),
+        ).fetchone()
+        w_sig: tuple[Any, ...] = (int(w_row["c"] or 0), int(w_row["m"] or 0)) if w_row else (0, 0)
+    except sqlite3.OperationalError:
+        w_sig = (0, 0)
+    return (
+        (int(d_row["c"] or 0), int(d_row["m"] or 0), str(d_row["e"] or "")) if d_row else (0, 0, ""),
+        (int(c_row["c"] or 0), int(c_row["m"] or 0), str(c_row["e"] or "")) if c_row else (0, 0, ""),
+        (int(s_row["c"] or 0), int(s_row["m"] or 0), str(s_row["e"] or "")) if s_row else (0, 0, ""),
+        w_sig,
+    )
+
+
 def get_parked_drain(
     conn: sqlite3.Connection,
     car_id: int = 1,
@@ -5693,6 +5979,55 @@ def get_parked_drain(
     if win_days not in {0, 30, 90, 365}:
         win_days = max(0, min(win_days, 3650))
     lim = max(0, min(int(limit), 5000)) if limit is not None else 0
+
+    efficiency = _get_car_efficiency(conn, car_id)
+    summary_cap_kwh = _get_usable_capacity_kwh(conn, car_id, efficiency)
+    ver_sig = _parked_drain_version_sig(conn, car_id)
+    cache_key = (
+        _get_db_cache_identity(conn),
+        int(car_id),
+        win_days,
+        str(timezone),
+        ver_sig,
+        round(efficiency, 5),
+        round(summary_cap_kwh, 3),
+    )
+
+    full_res, _ = _PARKED_DRAIN_CACHE.get_or_compute(
+        cache_key,
+        lambda: _compute_parked_drain_full(
+            conn,
+            car_id=car_id,
+            win_days=win_days,
+            timezone=timezone,
+            efficiency=efficiency,
+            summary_cap_kwh=summary_cap_kwh,
+        ),
+    )
+    all_events = full_res["events"]
+    if lim > 0 and lim < len(all_events):
+        return {
+            **full_res,
+            "events": all_events[:lim],
+            "has_more": True,
+        }
+    return {
+        **full_res,
+        "events": list(all_events),
+        "has_more": False,
+    }
+
+
+def _compute_parked_drain_full(
+    conn: sqlite3.Connection,
+    *,
+    car_id: int,
+    win_days: int,
+    timezone: str,
+    efficiency: float,
+    summary_cap_kwh: float,
+) -> dict[str, Any]:
+    lim = 0
 
     drives = conn.execute(
         """
@@ -5725,12 +6060,11 @@ def get_parked_drain(
         (car_id,),
     ).fetchall()
 
-    # Build unified chronological activity timeline
+    # Build unified chronological activity timeline (defer shorten_address until matched)
     activities: list[dict[str, Any]] = []
     for d in drives:
         end_gf = str(d["end_gf_name"] or "").strip() or None
         end_addr_raw = str(d["end_addr_name"] or "").strip() or None
-        end_addr_short = end_gf or (shorten_address(end_addr_raw) if end_addr_raw else None)
         activities.append(
             {
                 "type": "drive",
@@ -5746,14 +6080,14 @@ def get_parked_drain(
                 "outside_temp": d["outside_temp_avg"],
                 "distance_km": round(float(d["distance"]), 1) if d["distance"] is not None else 0.0,
                 "end_geofence_name": end_gf,
-                "end_address": end_addr_short,
+                "end_address_raw": end_addr_raw,
+                "end_address": end_gf,
                 "end_address_full": end_gf or end_addr_raw,
             }
         )
     for c in charges:
         c_gf = str(c["gf_name"] or "").strip() or None
         c_addr_raw = str(c["addr_name"] or "").strip() or None
-        c_addr_short = c_gf or (shorten_address(c_addr_raw) if c_addr_raw else None)
         activities.append(
             {
                 "type": "charge",
@@ -5769,12 +6103,25 @@ def get_parked_drain(
                 "outside_temp": c["outside_temp_avg"],
                 "distance_km": 0.0,
                 "end_geofence_name": c_gf,
-                "end_address": c_addr_short,
+                "end_address_raw": c_addr_raw,
+                "end_address": c_gf,
                 "end_address_full": c_gf or c_addr_raw,
             }
         )
 
     activities.sort(key=lambda x: x["start_date"])
+    _short_addr_cache: dict[str, str | None] = {}
+
+    def _resolve_short_addr(act: dict[str, Any]) -> str | None:
+        if act.get("end_address"):
+            return act["end_address"]
+        raw = act.get("end_address_raw")
+        if not raw:
+            return None
+        if raw not in _short_addr_cache:
+            _short_addr_cache[raw] = shorten_address(raw)
+        act["end_address"] = _short_addr_cache[raw]
+        return act["end_address"]
 
     # Preload states for fast in-memory interval classification
     state_rows = conn.execute(
@@ -5792,6 +6139,26 @@ def get_parked_drain(
         e_dt = _parse_utc(sr["end_date"])
         if s_dt is not None:
             parsed_states.append((s_dt, e_dt, str(sr["state"] or "unknown")))
+    state_starts: list[datetime] = [s for s, _, _ in parsed_states]
+
+    def _iter_overlapping_states(t_s: datetime, t_e: datetime):
+        if not parsed_states:
+            return
+        idx = bisect.bisect_left(state_starts, t_s)
+        while idx > 0:
+            prev_end = parsed_states[idx - 1][1]
+            if prev_end is None or prev_end > t_s:
+                idx -= 1
+            else:
+                break
+        n_st = len(parsed_states)
+        while idx < n_st:
+            s_dt, e_dt, st_name = parsed_states[idx]
+            if s_dt >= t_e:
+                break
+            if e_dt is None or e_dt > t_s:
+                yield s_dt, e_dt, st_name
+            idx += 1
 
     # Preload wake_audit_events (gracefully handle older DBs without the table)
     parsed_wake_events: list[tuple[datetime, datetime | None, str, list[str], bool]] = []
@@ -5826,9 +6193,27 @@ def get_parked_drain(
                 )
     except sqlite3.OperationalError:
         pass
+    wake_starts: list[datetime] = [w[0] for w in parsed_wake_events]
 
-    efficiency = _get_car_efficiency(conn, car_id)
-    summary_cap_kwh = _get_usable_capacity_kwh(conn, car_id, efficiency)
+    def _iter_overlapping_wakes(t_s: datetime, t_e: datetime):
+        if not parsed_wake_events:
+            return
+        idx = bisect.bisect_left(wake_starts, t_s)
+        while idx > 0:
+            prev_we = parsed_wake_events[idx - 1][1]
+            if prev_we is None or prev_we >= t_s:
+                idx -= 1
+            else:
+                break
+        n_wk = len(parsed_wake_events)
+        while idx < n_wk:
+            ws, we, ev_type, reasons, is_ext = parsed_wake_events[idx]
+            if ws > t_e:
+                break
+            eff_we = we if we is not None else ws
+            if eff_we >= t_s:
+                yield ws, we, ev_type, reasons, is_ext
+            idx += 1
 
     # Determine window cutoff anchored to latest activity
     anchor_dt: datetime | None = None
@@ -5842,12 +6227,8 @@ def get_parked_drain(
 
     def _compute_state_ratios(t_s: datetime, t_e: datetime) -> tuple[int, int, int, int, float]:
         state_secs: dict[str, float] = defaultdict(float)
-        for s_dt, e_dt, st_name in parsed_states:
+        for s_dt, e_dt, st_name in _iter_overlapping_states(t_s, t_e):
             eff_end = e_dt if e_dt is not None else t_e
-            if eff_end <= t_s:
-                continue
-            if s_dt >= t_e:
-                break
             ov_s = max(t_s, s_dt)
             ov_e = min(t_e, eff_end)
             if ov_e > ov_s:
@@ -5872,12 +6253,7 @@ def get_parked_drain(
     def _correlate_wakes(t_s: datetime, t_e: datetime) -> tuple[set[str], int]:
         reasons_set: set[str] = set()
         ext_wakes = 0
-        for ws, we, ev_type, reasons, is_ext in parsed_wake_events:
-            eff_we = we if we is not None else ws
-            if eff_we < t_s:
-                continue
-            if ws > t_e:
-                break
+        for ws, we, ev_type, reasons, is_ext in _iter_overlapping_wakes(t_s, t_e):
             if ev_type == "preheat_prep":
                 for r_name in reasons:
                     reasons_set.add(r_name)
@@ -5890,12 +6266,7 @@ def get_parked_drain(
 
     def _count_prefix_wakes(t_s: datetime, t_e: datetime) -> int:
         cnt = 0
-        for ws, we, ev_type, _, is_ext in parsed_wake_events:
-            eff_we = we if we is not None else ws
-            if eff_we < t_s:
-                continue
-            if ws > t_e:
-                break
+        for ws, we, ev_type, _, is_ext in _iter_overlapping_wakes(t_s, t_e):
             if ev_type == "external_wake" or is_ext:
                 cnt += 1
         return cnt
@@ -6182,12 +6553,8 @@ def get_parked_drain(
         has_prefix = bool(filtered_idle_hours and filtered_idle_hours > 0 and (seg_t1 - parent_t1).total_seconds() > 2.0)
 
         raw_slices: list[tuple[datetime, datetime, str, bool]] = []
-        for s_dt, e_dt, st_name in parsed_states:
+        for s_dt, e_dt, st_name in _iter_overlapping_states(parent_t1, parent_t2):
             eff_e = e_dt if e_dt is not None else parent_t2
-            if eff_e <= parent_t1:
-                continue
-            if s_dt >= parent_t2:
-                break
             ov_s = max(parent_t1, s_dt)
             ov_e = min(parent_t2, eff_e)
             if ov_e <= ov_s:
@@ -6239,7 +6606,7 @@ def get_parked_drain(
         for ps, pe, norm_st, is_filt in raw_slices:
             dur_min = round((pe - ps).total_seconds() / 60.0, 1)
             slice_wakes = 0
-            for ws, we, ev_type, _, is_ext in parsed_wake_events:
+            for ws, we, ev_type, _, is_ext in _iter_overlapping_wakes(ps, pe):
                 eff_we = we if we is not None else ws
                 # Half-open [ps, pe) attribution so a wake starting exactly at a state transition is counted once
                 if ws < ps:
@@ -6401,12 +6768,8 @@ def get_parked_drain(
         duration breakdown, or None when no qualifying zero-loss prefix exists.
         """
         ov: list[tuple[datetime, datetime, str]] = []
-        for ss, se, st in parsed_states:
+        for ss, se, st in _iter_overlapping_states(t_start, t_end):
             ee = se if se is not None else t_end
-            if ee <= t_start:
-                continue
-            if ss >= t_end:
-                break
             ov_s = max(t_start, ss)
             ov_e = min(t_end, ee)
             if ov_e > ov_s:
@@ -6534,6 +6897,15 @@ def get_parked_drain(
         if dur_hours >= 1.0:
             gaps.append((prev_a, next_a, t1, t2, dur_hours))
 
+    # Batch-prefetch all boundary position snapshots for candidate gaps in chunks of 500 PKs
+    gap_pos_ids: list[int] = []
+    for prev_a, next_a, _, _, _ in gaps:
+        if prev_a["end_pos_id"] is not None:
+            gap_pos_ids.append(int(prev_a["end_pos_id"]))
+        if next_a["start_pos_id"] is not None:
+            gap_pos_ids.append(int(next_a["start_pos_id"]))
+    prefetched_pos = _prefetch_positions_by_ids(conn, gap_pos_ids)
+
     # Process from newest to oldest
     for prev_a, next_a, t1, t2, dur_hours in reversed(gaps):
         snap_start = _lookup_pos_snapshot(
@@ -6544,6 +6916,7 @@ def get_parked_drain(
             "before",
             bound_min_ts=prev_a["start_date"],
             bound_max_ts=next_a["start_date"],
+            prefetched=prefetched_pos,
         )
         snap_end = _lookup_pos_snapshot(
             conn,
@@ -6553,6 +6926,7 @@ def get_parked_drain(
             "after",
             bound_min_ts=prev_a["end_date"],
             bound_max_ts=next_a["end_date"],
+            prefetched=prefetched_pos,
         )
 
         start_soc = prev_a["end_soc"] if prev_a["end_soc"] is not None else (snap_start["battery_level"] if snap_start else None)
@@ -6769,12 +7143,8 @@ def get_parked_drain(
                     off_s = 0.0
                     asl_s = 0.0
                     onl_s = 0.0
-                    for ss, se, st in parsed_states:
+                    for ss, se, st in _iter_overlapping_states(t1, first_on_dt):
                         ee = se if se is not None else first_on_dt
-                        if ee <= t1:
-                            continue
-                        if ss >= first_on_dt:
-                            break
                         ov_s = max(t1, ss)
                         ov_e = min(first_on_dt, ee)
                         if ov_e <= ov_s:
@@ -7152,6 +7522,8 @@ def get_parked_drain(
             drive_starts_parsed.append((ds_dt, da))
     drive_ends_parsed.sort(key=lambda x: x[0])
     drive_starts_parsed.sort(key=lambda x: x[0])
+    drive_end_ts = [x[0] for x in drive_ends_parsed]
+    drive_start_ts = [x[0] for x in drive_starts_parsed]
 
     charge_ends_parsed: list[tuple[datetime, dict[str, Any]]] = []
     for ca in activities:
@@ -7160,6 +7532,7 @@ def get_parked_drain(
             if ce_dt is not None:
                 charge_ends_parsed.append((ce_dt, ca))
     charge_ends_parsed.sort(key=lambda x: x[0])
+    charge_end_ts = [x[0] for x in charge_ends_parsed]
 
     def _serialize_drive_ref(da: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -7167,7 +7540,7 @@ def get_parked_drain(
             "start_time": da["start_date"],
             "end_time": da["end_date"],
             "end_time_local": _to_local_iso(da["end_date"], timezone),
-            "end_address": da.get("end_address") or da.get("end_address_full") or "未知地点",
+            "end_address": _resolve_short_addr(da) or da.get("end_address_full") or "未知地点",
             "distance_km": da.get("distance_km") or 0.0,
         }
 
@@ -7179,29 +7552,28 @@ def get_parked_drain(
             ev["climate_sub_badges"] = []
         ev["cold_lock_trace"] = None
 
-        # Match prev_drive / next_drive & park_location using ORIGINAL (pre-strip) start timestamp
+        # Match prev_drive / next_drive & park_location using ORIGINAL (pre-strip) start timestamp via bisect
         orig_dt = _parse_utc(ev.get("orig_start_date") or ev.get("start_date"))
         end_dt_ev = _parse_utc(ev.get("end_date"))
         prev_d = None
-        if orig_dt is not None:
-            for d_end, da in reversed(drive_ends_parsed):
-                if d_end <= orig_dt + timedelta(seconds=120):
-                    prev_d = da
-                    break
+        if orig_dt is not None and drive_end_ts:
+            pos_idx = bisect.bisect_right(drive_end_ts, orig_dt + timedelta(seconds=120)) - 1
+            if pos_idx >= 0:
+                prev_d = drive_ends_parsed[pos_idx][1]
         next_d = None
-        if end_dt_ev is not None:
-            for d_start, da in drive_starts_parsed:
-                if d_start >= end_dt_ev - timedelta(seconds=120):
-                    next_d = da
-                    break
+        if end_dt_ev is not None and drive_start_ts:
+            pos_idx = bisect.bisect_left(drive_start_ts, end_dt_ev - timedelta(seconds=120))
+            if pos_idx < len(drive_starts_parsed):
+                next_d = drive_starts_parsed[pos_idx][1]
         prev_c = None
-        if orig_dt is not None:
-            for c_end, ca in reversed(charge_ends_parsed):
-                if c_end <= orig_dt + timedelta(seconds=120):
-                    prev_c = ca
-                    break
+        if orig_dt is not None and charge_end_ts:
+            pos_idx = bisect.bisect_right(charge_end_ts, orig_dt + timedelta(seconds=120)) - 1
+            if pos_idx >= 0:
+                prev_c = charge_ends_parsed[pos_idx][1]
         park_loc = None
         park_loc_full = None
+        prev_d_addr = _resolve_short_addr(prev_d) if prev_d is not None else None
+        prev_c_addr = _resolve_short_addr(prev_c) if prev_c is not None else None
         if prev_d and prev_d.get("end_geofence_name"):
             park_loc = prev_d["end_geofence_name"]
             park_loc_full = prev_d["end_address_full"] or park_loc
@@ -7210,11 +7582,11 @@ def get_parked_drain(
         ):
             park_loc = prev_c["end_geofence_name"]
             park_loc_full = prev_c["end_address_full"] or park_loc
-        elif prev_d and prev_d.get("end_address"):
-            park_loc = prev_d["end_address"]
+        elif prev_d and prev_d_addr:
+            park_loc = prev_d_addr
             park_loc_full = prev_d["end_address_full"] or park_loc
-        elif prev_c and prev_c.get("end_address"):
-            park_loc = prev_c["end_address"]
+        elif prev_c and prev_c_addr:
+            park_loc = prev_c_addr
             park_loc_full = prev_c["end_address_full"] or park_loc
 
         ev["park_location"] = park_loc
@@ -7254,6 +7626,15 @@ def get_parked_drain(
                 continue
             trace_acts.append(act)
 
+        trace_missing_pids = [
+            int(pid)
+            for act in trace_acts
+            for pid in (act["start_pos_id"], act["end_pos_id"])
+            if pid is not None and int(pid) not in prefetched_pos
+        ]
+        if trace_missing_pids:
+            prefetched_pos.update(_prefetch_positions_by_ids(conn, trace_missing_pids))
+
         gap_cache: dict[tuple[str, int, str], int | None] = {}
 
         def _activity_gap(act: dict[str, Any], side: str) -> int | None:
@@ -7273,6 +7654,7 @@ def get_parked_drain(
                     direction,
                     bound_min_ts=act["start_date"],
                     bound_max_ts=act["end_date"],
+                    prefetched=prefetched_pos,
                 )
                 if snap and snap.get("battery_level") is not None and snap.get("usable_battery_level") is not None:
                     val = max(0, int(snap["battery_level"]) - int(snap["usable_battery_level"]))
@@ -8798,92 +9180,201 @@ def get_state_timeline(
 
     flat_base = _split_online_by_telemetry_or_drain(flat_base)
 
-    # Continuous boundary SOC & rated-range anchoring merging positions + charges (telescoping sum)
-    def _pick_latest_row(rows: list[Any]) -> Any:
-        best = None
-        best_dt: datetime | None = None
-        for rw in rows:
-            if rw is None or rw["val"] is None:
+    # Preload charges points in [start_dt - 30d, end_dt + 120s] once to eliminate N+1 temp B-tree sorts
+    _ch_fields = ("battery_level", "usable_battery_level", "rated_battery_range_km")
+    _ch_ts_map: dict[str, list[datetime]] = {f: [] for f in _ch_fields}
+    _ch_val_map: dict[str, list[Any]] = {f: [] for f in _ch_fields}
+    try:
+        ch_lo_str = (start_dt - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        ch_hi_str = (end_dt + timedelta(seconds=125)).strftime("%Y-%m-%d %H:%M:%S.%f")
+        ch_pre_rows = conn.execute(
+            """
+            SELECT ch.date, ch.battery_level, ch.usable_battery_level, ch.rated_battery_range_km
+            FROM charges ch
+            JOIN charging_processes cp ON ch.charging_process_id = cp.id
+            WHERE cp.car_id = ? AND ch.date >= ? AND ch.date <= ?
+            ORDER BY ch.date ASC
+            """,
+            (car_id, ch_lo_str, ch_hi_str),
+        ).fetchall()
+        # Ensure we also have the latest charge point prior to ch_lo_str if any
+        ch_prior = conn.execute(
+            """
+            SELECT ch.date, ch.battery_level, ch.usable_battery_level, ch.rated_battery_range_km
+            FROM charges ch
+            JOIN charging_processes cp ON ch.charging_process_id = cp.id
+            WHERE cp.car_id = ? AND ch.date < ?
+            ORDER BY ch.date DESC
+            LIMIT 1
+            """,
+            (car_id, ch_lo_str),
+        ).fetchone()
+        all_ch_rows = ([ch_prior] if ch_prior is not None else []) + list(ch_pre_rows)
+        for cr in all_ch_rows:
+            c_dt = _parse_utc(cr["date"])
+            if c_dt is None:
                 continue
-            r_dt = _parse_utc(rw["date"])
-            if r_dt is None:
-                continue
-            if best_dt is None or r_dt > best_dt:
-                best = rw
-                best_dt = r_dt
-        return best
+            for f in _ch_fields:
+                v = cr[f]
+                if v is not None:
+                    _ch_ts_map[f].append(c_dt)
+                    _ch_val_map[f].append(v)
+    except sqlite3.OperationalError:
+        pass
 
-    def _pick_earliest_row(rows: list[Any]) -> Any:
-        best = None
-        best_dt: datetime | None = None
-        for rw in rows:
-            if rw is None or rw["val"] is None:
-                continue
-            r_dt = _parse_utc(rw["date"])
-            if r_dt is None:
-                continue
-            if best_dt is None or r_dt < best_dt:
-                best = rw
-                best_dt = r_dt
-        return best
+    def _charge_anchor_le(field: str, ts_hi: datetime) -> tuple[datetime, Any] | None:
+        ts_list = _ch_ts_map.get(field)
+        if not ts_list:
+            return None
+        idx = bisect.bisect_right(ts_list, ts_hi) - 1
+        if idx >= 0:
+            return ts_list[idx], _ch_val_map[field][idx]
+        return None
 
-    def _query_anchor_pair(field: str, op_sql: str, bound_a: str, bound_b: str | None, order_dir: str) -> Any:
-        cands: list[Any] = []
-        if bound_b is None:
-            r_pos = conn.execute(
-                f"""
-                SELECT date, {field} AS val
+    def _charge_anchor_gt_le(field: str, ts_lo: datetime, ts_hi: datetime) -> tuple[datetime, Any] | None:
+        ts_list = _ch_ts_map.get(field)
+        if not ts_list:
+            return None
+        idx = bisect.bisect_right(ts_list, ts_lo)
+        if idx < len(ts_list) and ts_list[idx] <= ts_hi:
+            return ts_list[idx], _ch_val_map[field][idx]
+        return None
+
+    def _pos_single_le(field: str, bound_a: str) -> tuple[datetime, Any] | None:
+        r_pos = conn.execute(
+            f"""
+            SELECT date, {field} AS val
+            FROM positions
+            WHERE car_id = ? AND date <= ? AND {field} IS NOT NULL
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            (car_id, bound_a),
+        ).fetchone()
+        if r_pos is not None and r_pos["val"] is not None:
+            r_dt = _parse_utc(r_pos["date"])
+            if r_dt is not None:
+                return r_dt, r_pos["val"]
+        return None
+
+    def _pos_single_gt_le(field: str, bound_a: str, bound_b: str) -> tuple[datetime, Any] | None:
+        r_pos = conn.execute(
+            f"""
+            SELECT date, {field} AS val
+            FROM positions
+            WHERE car_id = ? AND date > ? AND date <= ? AND {field} IS NOT NULL
+            ORDER BY date ASC
+            LIMIT 1
+            """,
+            (car_id, bound_a, bound_b),
+        ).fetchone()
+        if r_pos is not None and r_pos["val"] is not None:
+            r_dt = _parse_utc(r_pos["date"])
+            if r_dt is not None:
+                return r_dt, r_pos["val"]
+        return None
+
+    def _pick_pair(
+        c1: tuple[datetime, Any] | None,
+        c2: tuple[datetime, Any] | None,
+        pick_latest: bool,
+    ) -> tuple[datetime, Any] | None:
+        if c1 is None:
+            return c2
+        if c2 is None:
+            return c1
+        if pick_latest:
+            return c1 if c1[0] >= c2[0] else c2
+        return c1 if c1[0] <= c2[0] else c2
+
+    def _anchor_bundle_at(
+        ts_dt: datetime,
+        allow_forward_from: datetime | None = None,
+        need_fields: tuple[str, ...] = _ch_fields,
+    ) -> dict[str, int | float | None]:
+        ts_exact_dt = ts_dt + timedelta(seconds=2)
+        ts_exact_plus = ts_exact_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+        fwd_end_dt = ts_dt + timedelta(seconds=120)
+        fwd_end = fwd_end_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+        pos_le: dict[str, tuple[datetime, Any] | None] = {f: None for f in need_fields}
+        try:
+            # One combined indexed query covers all 3 fields in the common case
+            p_rows = conn.execute(
+                """
+                SELECT date, battery_level, usable_battery_level, rated_battery_range_km
                 FROM positions
-                WHERE car_id = ? AND date {op_sql} ? AND {field} IS NOT NULL
-                ORDER BY date {order_dir}
-                LIMIT 1
+                WHERE car_id = ? AND date <= ?
+                ORDER BY date DESC
+                LIMIT 10
                 """,
-                (car_id, bound_a),
-            ).fetchone()
-            cands.append(r_pos)
-            try:
-                r_ch = conn.execute(
-                    f"""
-                    SELECT ch.date, ch.{field} AS val
-                    FROM charges ch
-                    JOIN charging_processes cp ON ch.charging_process_id = cp.id
-                    WHERE cp.car_id = ? AND ch.date {op_sql} ? AND ch.{field} IS NOT NULL
-                    ORDER BY ch.date {order_dir}
-                    LIMIT 1
-                    """,
-                    (car_id, bound_a),
-                ).fetchone()
-                cands.append(r_ch)
-            except sqlite3.OperationalError:
-                pass
-        else:
-            r_pos = conn.execute(
-                f"""
-                SELECT date, {field} AS val
-                FROM positions
-                WHERE car_id = ? AND date > ? AND date <= ? AND {field} IS NOT NULL
-                ORDER BY date {order_dir}
-                LIMIT 1
-                """,
-                (car_id, bound_a, bound_b),
-            ).fetchone()
-            cands.append(r_pos)
-            try:
-                r_ch = conn.execute(
-                    f"""
-                    SELECT ch.date, ch.{field} AS val
-                    FROM charges ch
-                    JOIN charging_processes cp ON ch.charging_process_id = cp.id
-                    WHERE cp.car_id = ? AND ch.date > ? AND ch.date <= ? AND ch.{field} IS NOT NULL
-                    ORDER BY ch.date {order_dir}
-                    LIMIT 1
-                    """,
-                    (car_id, bound_a, bound_b),
-                ).fetchone()
-                cands.append(r_ch)
-            except sqlite3.OperationalError:
-                pass
-        return _pick_latest_row(cands) if order_dir == "DESC" else _pick_earliest_row(cands)
+                (car_id, ts_exact_plus),
+            ).fetchall()
+            for pr in p_rows:
+                p_dt = _parse_utc(pr["date"])
+                if p_dt is None:
+                    continue
+                for f in need_fields:
+                    if pos_le[f] is None and pr[f] is not None:
+                        pos_le[f] = (p_dt, pr[f])
+                if all(pos_le[f] is not None for f in need_fields):
+                    break
+            # Fallback single-field lookup only if any field was NULL in all 10 recent frames
+            for f in need_fields:
+                if pos_le[f] is None:
+                    pos_le[f] = _pos_single_le(f, ts_exact_plus)
+        except sqlite3.OperationalError:
+            return {f: None for f in need_fields}
+
+        out_vals: dict[str, int | float | None] = {}
+        fwd_pos_cache: list[Any] | None = None
+
+        def _get_fwd_pos(field: str) -> tuple[datetime, Any] | None:
+            nonlocal fwd_pos_cache
+            if fwd_pos_cache is None:
+                try:
+                    fwd_pos_cache = conn.execute(
+                        """
+                        SELECT date, battery_level, usable_battery_level, rated_battery_range_km
+                        FROM positions
+                        WHERE car_id = ? AND date > ? AND date <= ?
+                        ORDER BY date ASC
+                        LIMIT 10
+                        """,
+                        (car_id, ts_exact_plus, fwd_end),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    fwd_pos_cache = []
+            for pr in fwd_pos_cache:
+                if pr[field] is not None:
+                    p_dt = _parse_utc(pr["date"])
+                    if p_dt is not None:
+                        return p_dt, pr[field]
+            return _pos_single_gt_le(field, ts_exact_plus, fwd_end)
+
+        for f in need_fields:
+            best = _pick_pair(pos_le[f], _charge_anchor_le(f, ts_exact_dt), pick_latest=True)
+            as_float = f == "rated_battery_range_km"
+            conv = (lambda v: round(float(v), 2)) if as_float else (lambda v: int(v))
+            if best is not None:
+                if allow_forward_from is not None and best[0] < allow_forward_from:
+                    fwd_best = _pick_pair(
+                        _get_fwd_pos(f),
+                        _charge_anchor_gt_le(f, ts_exact_dt, fwd_end_dt),
+                        pick_latest=False,
+                    )
+                    if fwd_best is not None:
+                        out_vals[f] = conv(fwd_best[1])
+                        continue
+                out_vals[f] = conv(best[1])
+            else:
+                fwd_best = _pick_pair(
+                    _get_fwd_pos(f),
+                    _charge_anchor_gt_le(f, ts_exact_dt, fwd_end_dt),
+                    pick_latest=False,
+                )
+                out_vals[f] = conv(fwd_best[1]) if fwd_best is not None else None
+        return out_vals
 
     def _anchor_value_at(
         ts_dt: datetime,
@@ -8891,27 +9382,9 @@ def get_state_timeline(
         allow_forward_from: datetime | None = None,
         as_float: bool = False,
     ) -> int | float | None:
-        ts_exact_plus = (ts_dt + timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S.%f")
-        conv = (lambda v: round(float(v), 2)) if as_float else (lambda v: int(v))
-        try:
-            row = _query_anchor_pair(field, "<=", ts_exact_plus, None, "DESC")
-            if row is not None and row["val"] is not None:
-                if allow_forward_from is not None:
-                    r_dt = _parse_utc(row["date"])
-                    if r_dt is not None and r_dt < allow_forward_from:
-                        fwd_end = (ts_dt + timedelta(seconds=120)).strftime("%Y-%m-%d %H:%M:%S.%f")
-                        fwd_row = _query_anchor_pair(field, "", ts_exact_plus, fwd_end, "ASC")
-                        if fwd_row is not None and fwd_row["val"] is not None:
-                            return conv(fwd_row["val"])
-                return conv(row["val"])
-            # Nothing before ts_dt -> try up to 120s forward (first available point)
-            fwd_end = (ts_dt + timedelta(seconds=120)).strftime("%Y-%m-%d %H:%M:%S.%f")
-            fwd_row = _query_anchor_pair(field, "", ts_exact_plus, fwd_end, "ASC")
-            if fwd_row is not None and fwd_row["val"] is not None:
-                return conv(fwd_row["val"])
-        except sqlite3.OperationalError:
-            return None
-        return None
+        return _anchor_bundle_at(ts_dt, allow_forward_from=allow_forward_from, need_fields=(field,)).get(field)
+
+    tl_drive_end_ts = [d_end_dt for d_end_dt, _ in tl_drive_refs]
 
     clean_base_intervals: list[dict[str, Any]] = []
     cat_minutes: dict[str, float] = {
@@ -8944,47 +9417,70 @@ def get_state_timeline(
                     break
 
         # Share exact boundary anchor with immediately preceding slice for mathematical continuity
+        can_reuse_prev = prev_ce is not None and abs((cs - prev_ce).total_seconds()) <= 1.0
+        need_s_fields: list[str] = []
+        s_bat: int | None = None
+        s_usable: int | None = None
+        s_range: float | None = None
+
         if matched_cp is not None and matched_cp["start_battery_level"] is not None:
-            s_bat: int | None = int(matched_cp["start_battery_level"])
-        elif prev_ce is not None and abs((cs - prev_ce).total_seconds()) <= 1.0 and prev_end_bat is not None:
+            s_bat = int(matched_cp["start_battery_level"])
+        elif can_reuse_prev and prev_end_bat is not None:
             s_bat = prev_end_bat
         else:
-            raw_sb = _anchor_value_at(cs, "battery_level")
-            s_bat = int(raw_sb) if raw_sb is not None else None
+            need_s_fields.append("battery_level")
 
         if matched_cp is not None and matched_cp["start_usable_battery_level"] is not None:
-            s_usable: int | None = int(matched_cp["start_usable_battery_level"])
-        elif prev_ce is not None and abs((cs - prev_ce).total_seconds()) <= 1.0 and prev_end_usable is not None:
+            s_usable = int(matched_cp["start_usable_battery_level"])
+        elif can_reuse_prev and prev_end_usable is not None:
             s_usable = prev_end_usable
         else:
-            raw_su = _anchor_value_at(cs, "usable_battery_level")
-            s_usable = int(raw_su) if raw_su is not None else None
+            need_s_fields.append("usable_battery_level")
 
         if matched_cp is not None and matched_cp["start_rated_range_km"] is not None:
-            s_range: float | None = float(matched_cp["start_rated_range_km"])
-        elif prev_ce is not None and abs((cs - prev_ce).total_seconds()) <= 1.0 and prev_end_range is not None:
+            s_range = float(matched_cp["start_rated_range_km"])
+        elif can_reuse_prev and prev_end_range is not None:
             s_range = prev_end_range
         else:
-            raw_sr = _anchor_value_at(cs, "rated_battery_range_km", as_float=True)
-            s_range = float(raw_sr) if raw_sr is not None else None
+            need_s_fields.append("rated_battery_range_km")
+
+        if need_s_fields:
+            s_bundle = _anchor_bundle_at(cs, need_fields=tuple(need_s_fields))
+            if "battery_level" in need_s_fields and s_bundle.get("battery_level") is not None:
+                s_bat = int(s_bundle["battery_level"])  # type: ignore[arg-type]
+            if "usable_battery_level" in need_s_fields and s_bundle.get("usable_battery_level") is not None:
+                s_usable = int(s_bundle["usable_battery_level"])  # type: ignore[arg-type]
+            if "rated_battery_range_km" in need_s_fields and s_bundle.get("rated_battery_range_km") is not None:
+                s_range = float(s_bundle["rated_battery_range_km"])  # type: ignore[arg-type]
+
+        need_e_fields: list[str] = []
+        e_bat: int | None = None
+        e_usable: int | None = None
+        e_range: float | None = None
 
         if matched_cp is not None and matched_cp["covers_full_end"] and matched_cp["end_battery_level"] is not None:
-            e_bat: int | None = int(matched_cp["end_battery_level"])
+            e_bat = int(matched_cp["end_battery_level"])
         else:
-            raw_eb = _anchor_value_at(ce, "battery_level", allow_forward_from=cs)
-            e_bat = int(raw_eb) if raw_eb is not None else None
+            need_e_fields.append("battery_level")
 
         if matched_cp is not None and matched_cp["covers_full_end"] and matched_cp["end_usable_battery_level"] is not None:
-            e_usable: int | None = int(matched_cp["end_usable_battery_level"])
+            e_usable = int(matched_cp["end_usable_battery_level"])
         else:
-            raw_eu = _anchor_value_at(ce, "usable_battery_level", allow_forward_from=cs)
-            e_usable = int(raw_eu) if raw_eu is not None else None
+            need_e_fields.append("usable_battery_level")
 
         if matched_cp is not None and matched_cp["covers_full_end"] and matched_cp["end_rated_range_km"] is not None:
-            e_range: float | None = float(matched_cp["end_rated_range_km"])
+            e_range = float(matched_cp["end_rated_range_km"])
         else:
-            raw_er = _anchor_value_at(ce, "rated_battery_range_km", allow_forward_from=cs, as_float=True)
-            e_range = float(raw_er) if raw_er is not None else None
+            need_e_fields.append("rated_battery_range_km")
+
+        if need_e_fields:
+            e_bundle = _anchor_bundle_at(ce, allow_forward_from=cs, need_fields=tuple(need_e_fields))
+            if "battery_level" in need_e_fields and e_bundle.get("battery_level") is not None:
+                e_bat = int(e_bundle["battery_level"])  # type: ignore[arg-type]
+            if "usable_battery_level" in need_e_fields and e_bundle.get("usable_battery_level") is not None:
+                e_usable = int(e_bundle["usable_battery_level"])  # type: ignore[arg-type]
+            if "rated_battery_range_km" in need_e_fields and e_bundle.get("rated_battery_range_km") is not None:
+                e_range = float(e_bundle["rated_battery_range_km"])  # type: ignore[arg-type]
 
         b_delta = (e_bat - s_bat) if (s_bat is not None and e_bat is not None) else payload.get("battery_delta")
         u_delta = (e_usable - s_usable) if (s_usable is not None and e_usable is not None) else payload.get("usable_delta")
@@ -8995,17 +9491,14 @@ def get_state_timeline(
         prev_end_usable = e_usable
         prev_end_range = e_range
 
-        # Attach park_location & prev_drive for non-driving intervals (pure in-memory)
+        # Attach park_location & prev_drive for non-driving intervals (pure in-memory bisect)
         tl_park_loc: str | None = None
         tl_park_loc_full: str | None = None
         tl_prev_drv_id: int | None = None
         tl_prev_drv_label: str | None = None
-        if cat != "driving":
-            matched_d_ref = None
-            for d_end_dt, d_ref in reversed(tl_drive_refs):
-                if d_end_dt <= cs + timedelta(seconds=120):
-                    matched_d_ref = d_ref
-                    break
+        if cat != "driving" and tl_drive_end_ts:
+            d_idx = bisect.bisect_right(tl_drive_end_ts, cs + timedelta(seconds=120)) - 1
+            matched_d_ref = tl_drive_refs[d_idx][1] if d_idx >= 0 else None
             if matched_d_ref is not None:
                 tl_park_loc = matched_d_ref.get("location")
                 tl_park_loc_full = matched_d_ref.get("location_full") or tl_park_loc
@@ -9672,211 +10165,252 @@ def _get_speed_efficiency_legacy_drives(conn: sqlite3.Connection, car_id: int, e
     }
 
 
+_SPEED_EFF_CACHE_SCHEMA = 1
+
+
 def get_speed_efficiency(conn: sqlite3.Connection, car_id: int = 1) -> dict[str, Any]:
-    """Compute speed-band energy efficiency using indexed instant cruising samples from positions.
+    """Compute speed-band energy efficiency using single-pass indexed instant cruising samples.
 
     Uses 6 speed buckets (20-40, 40-60, 60-80, 80-100, 100-120, 120+ km/h) over the most recent
-    365-day window (with adaptive ID stride sampling on multi-million-row tables to stay < 1.5s).
+    365-day window (or 180-day window on multi-million-row tables), backed by a singleflight
+    memory + atomic disk cache keyed by completed-drive fingerprint and local calendar date.
     """
     efficiency = _get_car_efficiency(conn, car_id)
+    fp = _get_completed_drives_fingerprint(conn, car_id)
+    drv_pos_sig = _get_latest_drive_pos_sig(conn, car_id, fp["max_completed_drive_id"])
+    today_local_date = datetime.now(_get_tz("Asia/Shanghai")).strftime("%Y-%m-%d")
 
-    # O(log N) boundary probe via idx_positions_car_date
-    latest_pos = conn.execute(
-        "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
-        (car_id,),
-    ).fetchone()
+    cache_key = (
+        _get_db_cache_identity(conn),
+        int(car_id),
+        _SPEED_EFF_CACHE_SCHEMA,
+        fp["completed_drive_count"],
+        fp["min_completed_drive_id"],
+        fp["max_completed_drive_id"],
+        fp["latest_completed_end_date"],
+        drv_pos_sig,
+        today_local_date,
+        round(efficiency, 5),
+    )
 
-    if latest_pos and latest_pos["date"]:
-        end_dt = _parse_utc(latest_pos["date"]) or datetime.now(_UTC)
-        start_dt = end_dt - timedelta(days=365)
-        start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
-        first_in_win = conn.execute(
-            "SELECT id FROM positions WHERE car_id = ? AND date >= ? ORDER BY date ASC LIMIT 1",
-            (car_id, start_str),
+    def _compute() -> dict[str, Any]:
+        cache_dir = _get_derived_cache_dir(conn)
+        disk_path = (cache_dir / f".cache_speed_eff_c{int(car_id)}.json") if cache_dir else None
+        disk_payload = _read_derived_json(disk_path)
+        if (
+            disk_payload is not None
+            and disk_payload.get("schema_version") == _SPEED_EFF_CACHE_SCHEMA
+            and disk_payload.get("fingerprint") == fp
+            and disk_payload.get("drv_pos_sig") == list(drv_pos_sig)
+            and disk_payload.get("today_local_date") == today_local_date
+            and disk_payload.get("efficiency") == round(efficiency, 5)
+            and isinstance(disk_payload.get("data"), dict)
+        ):
+            return disk_payload["data"]
+
+        # O(log N) boundary probe via idx_positions_car_date
+        latest_pos = conn.execute(
+            "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
+            (car_id,),
         ).fetchone()
-        max_id = int(latest_pos["id"])
-        min_id = int(first_in_win["id"]) if first_in_win else 0
-        span = max(1, max_id - min_id + 1)
 
-        # If 365-day window exceeds 3M rows, tighten to 180 days for guaranteed < 1.5s response
-        if span > 3_000_000:
-            start_dt = end_dt - timedelta(days=180)
+        by_bucket: dict[str, dict[str, Any]] = {}
+        unique_drive_ids: set[int] = set()
+        step = 1
+
+        if latest_pos and latest_pos["date"]:
+            end_dt = _parse_utc(latest_pos["date"]) or datetime.now(_UTC)
+            start_dt = end_dt - timedelta(days=365)
             start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
             first_in_win = conn.execute(
                 "SELECT id FROM positions WHERE car_id = ? AND date >= ? ORDER BY date ASC LIMIT 1",
                 (car_id, start_str),
             ).fetchone()
+            max_id = int(latest_pos["id"])
             min_id = int(first_in_win["id"]) if first_in_win else 0
             span = max(1, max_id - min_id + 1)
 
-        step = max(1, span // 120_000) if span > 150_000 else 1
+            # If 365-day window exceeds 3M rows, tighten to 180 days for fast cold scan
+            if span > 3_000_000:
+                start_dt = end_dt - timedelta(days=180)
+                start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+                first_in_win = conn.execute(
+                    "SELECT id FROM positions WHERE car_id = ? AND date >= ? ORDER BY date ASC LIMIT 1",
+                    (car_id, start_str),
+                ).fetchone()
+                min_id = int(first_in_win["id"]) if first_in_win else 0
+                span = max(1, max_id - min_id + 1)
 
-        # Low/mid speeds (20-100 km/h): high-volume, keep stride sampling for sub-second speed
-        rows_low = conn.execute(
-            """
-            SELECT
-                CASE
-                    WHEN speed < 40 THEN '20-40'
-                    WHEN speed < 60 THEN '40-60'
-                    WHEN speed < 80 THEN '60-80'
-                    ELSE '80-100'
-                END AS bucket,
-                COUNT(*) AS sample_count,
-                COUNT(DISTINCT drive_id) AS drive_count,
-                SUM(CASE WHEN power < 0 THEN 1 ELSE 0 END) AS neg_power_count,
-                SUM(CASE WHEN power < 0 THEN -power ELSE 0.0 END) AS neg_power_sum,
-                SUM(CASE WHEN power > 0 THEN power ELSE 0.0 END) AS pos_power_sum,
-                AVG(speed) AS avg_speed_kmh,
-                AVG(power) AS avg_power_kw,
-                MIN(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS min_wh_per_km,
-                MAX(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS max_wh_per_km
-            FROM positions
-            WHERE car_id = ?
-              AND date >= ?
-              AND drive_id IS NOT NULL
-              AND speed >= 20 AND speed < 100
-              AND power IS NOT NULL AND power > -80 AND power < 250
-              AND (id % ? = 0)
-            GROUP BY bucket
-            """,
-            (car_id, start_str, step),
-        ).fetchall()
+            step = max(1, span // 120_000) if span > 150_000 else 1
 
-        # High speeds (>= 100 km/h): sparse, scan ALL points in window (no stride sampling)
-        rows_high = conn.execute(
-            """
-            SELECT
-                CASE
-                    WHEN speed < 120 THEN '100-120'
-                    ELSE '120+'
-                END AS bucket,
-                COUNT(*) AS sample_count,
-                COUNT(DISTINCT drive_id) AS drive_count,
-                SUM(CASE WHEN power < 0 THEN 1 ELSE 0 END) AS neg_power_count,
-                SUM(CASE WHEN power < 0 THEN -power ELSE 0.0 END) AS neg_power_sum,
-                SUM(CASE WHEN power > 0 THEN power ELSE 0.0 END) AS pos_power_sum,
-                AVG(speed) AS avg_speed_kmh,
-                AVG(power) AS avg_power_kw,
-                MIN(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS min_wh_per_km,
-                MAX(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS max_wh_per_km
-            FROM positions
-            WHERE car_id = ?
-              AND date >= ?
-              AND drive_id IS NOT NULL
-              AND speed >= 100 AND speed <= 220
-              AND power IS NOT NULL AND power > -80 AND power < 250
-            GROUP BY bucket
-            """,
-            (car_id, start_str),
-        ).fetchall()
-        rows = list(rows_low) + list(rows_high)
-        uniq_row = conn.execute(
-            """
-            SELECT COUNT(DISTINCT drive_id) AS uniq_cnt
-            FROM positions
-            WHERE car_id = ?
-              AND date >= ?
-              AND drive_id IS NOT NULL
-              AND speed >= 20 AND speed <= 220
-              AND power IS NOT NULL AND power > -80 AND power < 250
-            """,
-            (car_id, start_str),
-        ).fetchone()
-        unique_drive_count = int(uniq_row["uniq_cnt"] or 0) if uniq_row else 0
-    else:
-        rows = []
-        step = 1
-        unique_drive_count = 0
+            # Merged bucket scan: low/mid stride-sampled + high-speed unsampled in 1 pass (~900ms cold)
+            rows = conn.execute(
+                """
+                SELECT
+                    CASE
+                        WHEN speed < 40 THEN '20-40'
+                        WHEN speed < 60 THEN '40-60'
+                        WHEN speed < 80 THEN '60-80'
+                        WHEN speed < 100 THEN '80-100'
+                        WHEN speed < 120 THEN '100-120'
+                        ELSE '120+'
+                    END AS bucket,
+                    COUNT(*) AS sample_count,
+                    COUNT(DISTINCT drive_id) AS drive_count,
+                    SUM(CASE WHEN power < 0 THEN 1 ELSE 0 END) AS neg_power_count,
+                    SUM(CASE WHEN power < 0 THEN -power ELSE 0.0 END) AS neg_power_sum,
+                    SUM(CASE WHEN power > 0 THEN power ELSE 0.0 END) AS pos_power_sum,
+                    AVG(speed) AS avg_speed_kmh,
+                    AVG(power) AS avg_power_kw,
+                    MIN(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS min_wh_per_km,
+                    MAX(CASE WHEN (power * 1000.0 / speed) BETWEEN 40.0 AND 600.0 THEN (power * 1000.0 / speed) END) AS max_wh_per_km
+                FROM positions
+                WHERE car_id = ?
+                  AND date >= ?
+                  AND drive_id IS NOT NULL
+                  AND speed >= 20 AND speed <= 220
+                  AND power IS NOT NULL AND power > -80 AND power < 250
+                  AND (speed >= 100 OR (id % ? = 0))
+                GROUP BY bucket
+                """,
+                (car_id, start_str, step),
+            ).fetchall()
 
-    by_bucket = {r["bucket"]: r for r in rows}
-    total_samples = sum(int(r["sample_count"] or 0) for r in rows)
-
-    if total_samples == 0:
-        # Preserve backward compatibility if DB only contains drive summaries without position speed/power
-        has_drives = conn.execute(
-            "SELECT 1 FROM drives WHERE car_id = ? AND distance > 0.5 AND duration_min > 0 LIMIT 1",
-            (car_id,),
-        ).fetchone()
-        if has_drives is not None:
-            return _get_speed_efficiency_legacy_drives(conn, car_id, efficiency)
-
-    buckets: list[dict[str, Any]] = []
-    total_drives_set_approx = 0
-    for key, label, lo, hi in INSTANT_SPEED_BUCKETS:
-        r = by_bucket.get(key)
-        is_sampled = lo < 100 and step > 1
-        if r and int(r["sample_count"] or 0) > 0:
-            s_cnt = int(r["sample_count"])
-            d_cnt = int(r["drive_count"] or 0)
-            neg_cnt = int(r["neg_power_count"] or 0)
-            neg_sum = float(r["neg_power_sum"] or 0.0)
-            pos_sum = float(r["pos_power_sum"] or 0.0)
-            regen_time_ratio_pct = round((neg_cnt * 100.0) / s_cnt, 1) if s_cnt > 0 else 0.0
-            regen_energy_ratio_pct = round((neg_sum * 100.0) / pos_sum, 1) if pos_sum > 0 else 0.0
-            regen_ratio_pct = regen_time_ratio_pct
-            low_sample = bool(d_cnt < 10 or s_cnt < 50)
-            total_drives_set_approx += d_cnt
-            avg_spd = float(r["avg_speed_kmh"])
-            avg_pwr = float(r["avg_power_kw"])
-            raw_wh = (avg_pwr / avg_spd) * 1000.0 if avg_spd > 0 else None
-            avg_wh = round(max(40.0, min(600.0, raw_wh)), 1) if raw_wh is not None else None
-            min_wh = round(float(r["min_wh_per_km"]), 1) if r["min_wh_per_km"] is not None else avg_wh
-            max_wh = round(float(r["max_wh_per_km"]), 1) if r["max_wh_per_km"] is not None else avg_wh
-            buckets.append(
-                {
-                    "bucket": key,
-                    "range": key,
-                    "label": label,
-                    "min_speed_kmh": lo,
-                    "max_speed_kmh": hi,
+            for r in rows:
+                s_cnt = int(r["sample_count"] or 0)
+                if s_cnt <= 0:
+                    continue
+                by_bucket[str(r["bucket"])] = {
                     "sample_count": s_cnt,
-                    "drive_count": d_cnt,
-                    "regen_ratio_pct": regen_ratio_pct,
-                    "regen_time_ratio_pct": regen_time_ratio_pct,
-                    "regen_energy_ratio_pct": regen_energy_ratio_pct,
-                    "low_sample": low_sample,
-                    "sampled": is_sampled,
-                    "avg_speed_kmh": round(avg_spd, 1),
-                    "avg_power_kw": round(avg_pwr, 2),
-                    "avg_wh_per_km": avg_wh,
-                    "min_wh_per_km": min_wh,
-                    "max_wh_per_km": max_wh,
+                    "drive_count": int(r["drive_count"] or 0),
+                    "neg_power_count": int(r["neg_power_count"] or 0),
+                    "neg_power_sum": float(r["neg_power_sum"] or 0.0),
+                    "pos_power_sum": float(r["pos_power_sum"] or 0.0),
+                    "speed_sum": float(r["avg_speed_kmh"] or 0.0) * s_cnt,
+                    "power_sum": float(r["avg_power_kw"] or 0.0) * s_cnt,
+                    "min_wh_per_km": float(r["min_wh_per_km"]) if r["min_wh_per_km"] is not None else None,
+                    "max_wh_per_km": float(r["max_wh_per_km"]) if r["max_wh_per_km"] is not None else None,
                 }
-            )
-        else:
-            buckets.append(
-                {
-                    "bucket": key,
-                    "range": key,
-                    "label": label,
-                    "min_speed_kmh": lo,
-                    "max_speed_kmh": hi,
-                    "sample_count": 0,
-                    "drive_count": 0,
-                    "regen_ratio_pct": 0.0,
-                    "regen_time_ratio_pct": 0.0,
-                    "regen_energy_ratio_pct": 0.0,
-                    "low_sample": True,
-                    "sampled": is_sampled,
-                    "avg_speed_kmh": None,
-                    "avg_power_kw": None,
-                    "avg_wh_per_km": None,
-                    "min_wh_per_km": None,
-                    "max_wh_per_km": None,
-                }
-            )
 
-    return {
-        "car_id": car_id,
-        "method": "instant_sampling",
-        "sampling_step": step,
-        "high_speed_unsampled": True,
-        "efficiency_kwh_per_km": efficiency,
-        "total_samples": total_samples,
-        "unique_drive_count": unique_drive_count,
-        "total_drives_analyzed": total_drives_set_approx,
-        "buckets": buckets,
-    }
+            uniq_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT drive_id) AS uniq_cnt
+                FROM positions
+                WHERE car_id = ?
+                  AND date >= ?
+                  AND drive_id IS NOT NULL
+                  AND speed >= 20 AND speed <= 220
+                  AND power IS NOT NULL AND power > -80 AND power < 250
+                """,
+                (car_id, start_str),
+            ).fetchone()
+            unique_drive_count = int(uniq_row["uniq_cnt"] or 0) if uniq_row else 0
+        else:
+            unique_drive_count = 0
+
+        total_samples = sum(int(acc["sample_count"]) for acc in by_bucket.values())
+
+        if total_samples == 0:
+            has_drives = conn.execute(
+                "SELECT 1 FROM drives WHERE car_id = ? AND distance > 0.5 AND duration_min > 0 LIMIT 1",
+                (car_id,),
+            ).fetchone()
+            if has_drives is not None:
+                return _get_speed_efficiency_legacy_drives(conn, car_id, efficiency)
+
+        buckets: list[dict[str, Any]] = []
+        total_drives_set_approx = 0
+        for key, label, lo, hi in INSTANT_SPEED_BUCKETS:
+            acc = by_bucket.get(key)
+            is_sampled = lo < 100 and step > 1
+            if acc and int(acc["sample_count"]) > 0:
+                s_cnt = int(acc["sample_count"])
+                d_cnt = int(acc["drive_count"])
+                neg_cnt = int(acc["neg_power_count"])
+                neg_sum = float(acc["neg_power_sum"])
+                pos_sum = float(acc["pos_power_sum"])
+                regen_time_ratio_pct = round((neg_cnt * 100.0) / s_cnt, 1) if s_cnt > 0 else 0.0
+                regen_energy_ratio_pct = round((neg_sum * 100.0) / pos_sum, 1) if pos_sum > 0 else 0.0
+                regen_ratio_pct = regen_time_ratio_pct
+                low_sample = bool(d_cnt < 10 or s_cnt < 50)
+                total_drives_set_approx += d_cnt
+                avg_spd = float(acc["speed_sum"]) / s_cnt
+                avg_pwr = float(acc["power_sum"]) / s_cnt
+                raw_wh = (avg_pwr / avg_spd) * 1000.0 if avg_spd > 0 else None
+                avg_wh = round(max(40.0, min(600.0, raw_wh)), 1) if raw_wh is not None else None
+                min_wh = round(float(acc["min_wh_per_km"]), 1) if acc["min_wh_per_km"] is not None else avg_wh
+                max_wh = round(float(acc["max_wh_per_km"]), 1) if acc["max_wh_per_km"] is not None else avg_wh
+                buckets.append(
+                    {
+                        "bucket": key,
+                        "range": key,
+                        "label": label,
+                        "min_speed_kmh": lo,
+                        "max_speed_kmh": hi,
+                        "sample_count": s_cnt,
+                        "drive_count": d_cnt,
+                        "regen_ratio_pct": regen_ratio_pct,
+                        "regen_time_ratio_pct": regen_time_ratio_pct,
+                        "regen_energy_ratio_pct": regen_energy_ratio_pct,
+                        "low_sample": low_sample,
+                        "sampled": is_sampled,
+                        "avg_speed_kmh": round(avg_spd, 1),
+                        "avg_power_kw": round(avg_pwr, 2),
+                        "avg_wh_per_km": avg_wh,
+                        "min_wh_per_km": min_wh,
+                        "max_wh_per_km": max_wh,
+                    }
+                )
+            else:
+                buckets.append(
+                    {
+                        "bucket": key,
+                        "range": key,
+                        "label": label,
+                        "min_speed_kmh": lo,
+                        "max_speed_kmh": hi,
+                        "sample_count": 0,
+                        "drive_count": 0,
+                        "regen_ratio_pct": 0.0,
+                        "regen_time_ratio_pct": 0.0,
+                        "regen_energy_ratio_pct": 0.0,
+                        "low_sample": True,
+                        "sampled": is_sampled,
+                        "avg_speed_kmh": None,
+                        "avg_power_kw": None,
+                        "avg_wh_per_km": None,
+                        "min_wh_per_km": None,
+                        "max_wh_per_km": None,
+                    }
+                )
+
+        res = {
+            "car_id": car_id,
+            "method": "instant_sampling",
+            "sampling_step": step,
+            "high_speed_unsampled": True,
+            "efficiency_kwh_per_km": efficiency,
+            "total_samples": total_samples,
+            "unique_drive_count": unique_drive_count,
+            "total_drives_analyzed": total_drives_set_approx,
+            "buckets": buckets,
+        }
+        if disk_path is not None and fp["completed_drive_count"] > 0:
+            _atomic_write_json(
+                disk_path,
+                {
+                    "schema_version": _SPEED_EFF_CACHE_SCHEMA,
+                    "fingerprint": fp,
+                    "drv_pos_sig": list(drv_pos_sig),
+                    "today_local_date": today_local_date,
+                    "efficiency": round(efficiency, 5),
+                    "data": res,
+                },
+            )
+        return res
+
+    result, _ = _SPEED_EFF_CACHE.get_or_compute(cache_key, _compute)
+    return result
 
 
 _REGEN_SAVINGS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -9886,12 +10420,14 @@ _REGEN_SAVINGS_CACHE_MAX = 64
 _DEFAULT_ELECTRICITY_UNIT_PRICE = 0.55
 _REGEN_DT_CAP_SECONDS = 15.0
 _REGEN_TARGET_POINTS = 600_000
+_REGEN_PER_DRIVE_SCHEMA = 1
 
 
 def _clear_regen_savings_cache() -> None:
     with _REGEN_SAVINGS_CACHE_LOCK:
         _REGEN_SAVINGS_CACHE.clear()
         _REGEN_BREAKDOWNS_CACHE.clear()
+    _REGEN_STORE_CACHE.clear()
 
 
 def _get_db_cache_identity(conn: sqlite3.Connection) -> str:
@@ -9907,6 +10443,261 @@ def _get_db_cache_identity(conn: sqlite3.Connection) -> str:
     return f"mem:{id(conn)}"
 
 
+def _query_regen_per_drive_metrics(
+    conn: sqlite3.Connection,
+    car_id: int,
+    *,
+    step: int = 1,
+    drive_ids: Sequence[int] | None = None,
+    start_str: str | None = None,
+) -> dict[int, list[float]]:
+    """Aggregate regen energy/duration/climate-zone metrics per drive_id in one SQL pass."""
+    where_parts = [
+        "p.car_id = ?",
+        "p.drive_id IS NOT NULL",
+        "p.power IS NOT NULL",
+        "p.power BETWEEN -100 AND 300",
+    ]
+    params: list[Any] = [car_id]
+
+    if drive_ids is not None:
+        ids_clean = sorted({int(d) for d in drive_ids if d is not None})
+        if not ids_clean:
+            return {}
+        out_all: dict[int, list[float]] = {}
+        for i in range(0, len(ids_clean), 200):
+            chunk = ids_clean[i : i + 200]
+            ph = ",".join("?" * len(chunk))
+            sub_where = [
+                f"p.drive_id IN ({ph})",
+                "p.car_id = ?",
+                "p.power IS NOT NULL",
+                "p.power BETWEEN -100 AND 300",
+            ]
+            sub_params: list[Any] = list(chunk) + [car_id]
+            if step > 1:
+                sub_where.append("(p.id % ? = 0)")
+                sub_params.append(step)
+            sql = _build_regen_per_drive_sql(" AND ".join(sub_where))
+            for r in conn.execute(sql, sub_params + [_REGEN_DT_CAP_SECONDS]).fetchall():
+                out_all[int(r[0])] = [float(r[j] or 0.0) for j in range(1, 30)]
+        return out_all
+
+    if start_str:
+        where_parts.append("p.date >= ?")
+        params.append(start_str)
+    if step > 1:
+        where_parts.append("(p.id % ? = 0)")
+        params.append(step)
+
+    sql = _build_regen_per_drive_sql(" AND ".join(where_parts))
+    rows = conn.execute(sql, params + [_REGEN_DT_CAP_SECONDS]).fetchall()
+    return {int(r[0]): [float(r[j] or 0.0) for j in range(1, 30)] for r in rows}
+
+
+def _build_regen_per_drive_sql(where_sql: str) -> str:
+    return f"""
+        WITH seq AS (
+            SELECT
+                p.drive_id,
+                julianday(p.date) * 86400.0 AS ts_s,
+                p.power,
+                COALESCE(p.outside_temp, d.outside_temp_avg) AS eff_temp,
+                LAG(julianday(p.date) * 86400.0) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_ts_s,
+                LAG(p.power) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_power,
+                LAG(COALESCE(p.outside_temp, d.outside_temp_avg)) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_temp
+            FROM positions p
+            LEFT JOIN drives d ON p.drive_id = d.id
+            WHERE {where_sql}
+        )
+        SELECT
+            drive_id,
+            COUNT(*) AS step_count,
+            SUM(CASE WHEN prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(ts_s - prev_ts_s),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp < 0.0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN prev_temp < 0.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp < 0.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp < 0.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp < 0.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp > 30.0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN prev_temp > 30.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp > 30.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp > 30.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END),
+            SUM(CASE WHEN prev_temp > 30.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END)
+        FROM seq
+        WHERE prev_ts_s IS NOT NULL
+          AND (ts_s - prev_ts_s) > 0.0
+          AND (ts_s - prev_ts_s) <= ?
+        GROUP BY drive_id
+    """
+
+
+def _load_or_build_regen_store(
+    conn: sqlite3.Connection,
+    car_id: int,
+    fp: dict[str, Any],
+    drv_pos_sig: tuple[int, int, str],
+) -> dict[str, Any]:
+    """Load, incrementally update, or build the unified per-drive regen store (memory + atomic disk)."""
+    db_id = _get_db_cache_identity(conn)
+    store_key = (
+        db_id,
+        int(car_id),
+        _REGEN_PER_DRIVE_SCHEMA,
+        fp["completed_drive_count"],
+        fp["min_completed_drive_id"],
+        fp["max_completed_drive_id"],
+        fp["latest_completed_end_date"],
+        drv_pos_sig,
+    )
+
+    def _compute() -> dict[str, Any]:
+        cache_dir = _get_derived_cache_dir(conn)
+        disk_path = (cache_dir / f".cache_regen_drives_c{int(car_id)}.json") if cache_dir else None
+        disk_payload = _read_derived_json(disk_path)
+
+        # 1. Exact disk cache hit
+        if (
+            disk_payload is not None
+            and disk_payload.get("schema_version") == _REGEN_PER_DRIVE_SCHEMA
+            and disk_payload.get("fingerprint") == fp
+            and disk_payload.get("drv_pos_sig") == list(drv_pos_sig)
+            and isinstance(disk_payload.get("per_drive"), dict)
+        ):
+            per_d = {int(k): v for k, v in disk_payload["per_drive"].items() if isinstance(v, list) and len(v) == 29}
+            return {
+                "sampling_step": int(disk_payload.get("sampling_step") or 1),
+                "recent_30d_exact_cutoff": disk_payload.get("recent_30d_exact_cutoff"),
+                "per_drive": per_d,
+            }
+
+        # 2. Check safe incremental append on top of existing disk cache
+        if (
+            disk_payload is not None
+            and disk_payload.get("schema_version") == _REGEN_PER_DRIVE_SCHEMA
+            and isinstance(disk_payload.get("fingerprint"), dict)
+            and isinstance(disk_payload.get("per_drive"), dict)
+        ):
+            old_fp = disk_payload["fingerprint"]
+            old_max_id = int(old_fp.get("max_completed_drive_id") or 0)
+            old_cnt = int(old_fp.get("completed_drive_count") or 0)
+            old_end = str(old_fp.get("latest_completed_end_date") or "")
+            if (
+                old_max_id > 0
+                and old_fp.get("car_id") == fp["car_id"]
+                and old_fp.get("min_completed_drive_id") == fp["min_completed_drive_id"]
+                and fp["max_completed_drive_id"] >= old_max_id
+                and fp["completed_drive_count"] >= old_cnt
+            ):
+                chk = conn.execute(
+                    "SELECT end_date FROM drives WHERE id = ? AND car_id = ?",
+                    (old_max_id, car_id),
+                ).fetchone()
+                if chk is not None and str(chk["end_date"] or "") == old_end:
+                    per_d = {
+                        int(k): v
+                        for k, v in disk_payload["per_drive"].items()
+                        if isinstance(v, list) and len(v) == 29
+                    }
+                    new_rows = conn.execute(
+                        "SELECT id FROM drives WHERE car_id = ? AND end_date IS NOT NULL AND id > ?",
+                        (car_id, old_max_id),
+                    ).fetchall()
+                    delta_ids = [int(r["id"]) for r in new_rows]
+                    # Also refresh old_max_id if new positions were appended to it
+                    if not delta_ids and disk_payload.get("drv_pos_sig") != list(drv_pos_sig):
+                        delta_ids.append(old_max_id)
+                    if delta_ids:
+                        per_d.update(_query_regen_per_drive_metrics(conn, car_id, step=1, drive_ids=delta_ids))
+                    # Persist completed drives atomically
+                    if disk_path is not None and fp["completed_drive_count"] > 0:
+                        _atomic_write_json(
+                            disk_path,
+                            {
+                                "schema_version": _REGEN_PER_DRIVE_SCHEMA,
+                                "fingerprint": fp,
+                                "drv_pos_sig": list(drv_pos_sig),
+                                "sampling_step": int(disk_payload.get("sampling_step") or 1),
+                                "recent_30d_exact_cutoff": disk_payload.get("recent_30d_exact_cutoff"),
+                                "per_drive": {str(k): v for k, v in per_d.items()},
+                            },
+                        )
+                    # Merge any currently open drive in memory only (not persisted until closed)
+                    open_did = int(drv_pos_sig[0] or 0)
+                    if open_did > 0:
+                        per_d.update(_query_regen_per_drive_metrics(conn, car_id, step=1, drive_ids=[open_did]))
+                    return {
+                        "sampling_step": int(disk_payload.get("sampling_step") or 1),
+                        "recent_30d_exact_cutoff": disk_payload.get("recent_30d_exact_cutoff"),
+                        "per_drive": per_d,
+                    }
+
+        # 3. Full initial build (single SQL pass across all history + optional exact recent 30d)
+        latest_pos = conn.execute(
+            "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
+            (car_id,),
+        ).fetchone()
+        if not latest_pos or not latest_pos["date"]:
+            return {"sampling_step": 1, "recent_30d_exact_cutoff": None, "per_drive": {}}
+
+        first_pos = conn.execute(
+            "SELECT id FROM positions WHERE car_id = ? ORDER BY date ASC LIMIT 1",
+            (car_id,),
+        ).fetchone()
+        max_pos_id = int(latest_pos["id"])
+        min_pos_id = int(first_pos["id"]) if first_pos else 0
+        span = max(1, max_pos_id - min_pos_id + 1)
+        step = 1 if span <= _REGEN_TARGET_POINTS else max(1, span // _REGEN_TARGET_POINTS)
+
+        per_d = _query_regen_per_drive_metrics(conn, car_id, step=step)
+        recent_cutoff: str | None = None
+        if step > 1:
+            end_dt = _parse_utc(latest_pos["date"]) or datetime.now(_UTC)
+            recent_cutoff = (end_dt - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+            # Sequential range scan via idx_positions_car_date (~1.5s vs 11s random drive seeks)
+            per_d.update(_query_regen_per_drive_metrics(conn, car_id, step=1, start_str=recent_cutoff))
+
+        if disk_path is not None and fp["completed_drive_count"] > 0:
+            open_did = int(drv_pos_sig[0] or 0)
+            persist_map = {str(k): v for k, v in per_d.items() if k != open_did}
+            _atomic_write_json(
+                disk_path,
+                {
+                    "schema_version": _REGEN_PER_DRIVE_SCHEMA,
+                    "fingerprint": fp,
+                    "drv_pos_sig": list(drv_pos_sig),
+                    "sampling_step": step,
+                    "recent_30d_exact_cutoff": recent_cutoff,
+                    "per_drive": persist_map,
+                },
+            )
+        return {
+            "sampling_step": step,
+            "recent_30d_exact_cutoff": recent_cutoff,
+            "per_drive": per_d,
+        }
+
+    store, _ = _REGEN_STORE_CACHE.get_or_compute(store_key, _compute)
+    return store
+
+
 def get_regen_savings(
     conn: sqlite3.Connection,
     car_id: int = 1,
@@ -9914,33 +10705,25 @@ def get_regen_savings(
 ) -> dict[str, Any]:
     """Compute regenerative braking energy savings via time-stepped power integration.
 
-    Integrates valid driving frames (drive_id IS NOT NULL, -100 <= power <= 300 kW) grouped by
-    drive_id in chronological order using left-endpoint integration with a 0 < dt <= 15s clamp
-    to avoid inflating energy across disconnects or tunnels.
+    Backed by a unified per-drive incremental persistent cache (keyed by completed-drive
+    fingerprint and driving telemetry signature so parked positions never bust the cache).
     """
     t0 = time.perf_counter()
     days_norm = int(days) if int(days) in (0, 30, 90, 365) else 365
     efficiency = _get_car_efficiency(conn, car_id)
 
-    max_drv_row = conn.execute(
-        "SELECT MAX(id) AS max_id FROM drives WHERE car_id = ? AND end_date IS NOT NULL",
-        (car_id,),
-    ).fetchone()
-    max_drive_id = int(max_drv_row["max_id"] or 0) if max_drv_row else 0
-
-    latest_pos = conn.execute(
-        "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
-        (car_id,),
-    ).fetchone()
-    max_pos_id = int(latest_pos["id"]) if latest_pos else 0
-    end_str = str(latest_pos["date"]) if latest_pos and latest_pos["date"] else None
+    fp = _get_completed_drives_fingerprint(conn, car_id)
+    drv_pos_sig = _get_latest_drive_pos_sig(conn, car_id, fp["max_completed_drive_id"])
 
     cache_key = (
         _get_db_cache_identity(conn),
         int(car_id),
         days_norm,
-        max_drive_id,
-        max_pos_id,
+        fp["completed_drive_count"],
+        fp["min_completed_drive_id"],
+        fp["max_completed_drive_id"],
+        fp["latest_completed_end_date"],
+        drv_pos_sig,
     )
 
     cached_raw: dict[str, Any] | None = None
@@ -9952,6 +10735,12 @@ def get_regen_savings(
     cache_hit = cached_raw is not None
 
     if cached_raw is None:
+        latest_pos = conn.execute(
+            "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
+            (car_id,),
+        ).fetchone()
+        end_str = str(latest_pos["date"]) if latest_pos and latest_pos["date"] else None
+
         if not latest_pos or not end_str:
             cached_raw = {
                 "step_count": 0,
@@ -9975,144 +10764,85 @@ def get_regen_savings(
                 "drives_avg_wh_per_km": None,
             }
         else:
+            store = _load_or_build_regen_store(conn, car_id, fp, drv_pos_sig)
+            per_drive: dict[int, list[float]] = store["per_drive"]
             end_dt = _parse_utc(end_str) or datetime.now(_UTC)
             if days_norm > 0:
                 start_dt = end_dt - timedelta(days=days_norm)
                 start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
-                first_in_win = conn.execute(
-                    "SELECT id, date FROM positions WHERE car_id = ? AND date >= ? ORDER BY date ASC LIMIT 1",
-                    (car_id, start_str),
-                ).fetchone()
-                min_id = int(first_in_win["id"]) if first_in_win else max_pos_id
-                start_clause = "AND p.date >= ?"
-                start_params: tuple[Any, ...] = (start_str,)
                 drv_start_clause = "AND start_date >= ?"
                 drv_start_params: tuple[Any, ...] = (start_str,)
-                window_start = start_str
+                window_start: str | None = start_str
             else:
                 first_pos = conn.execute(
-                    "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date ASC LIMIT 1",
+                    "SELECT date FROM positions WHERE car_id = ? ORDER BY date ASC LIMIT 1",
                     (car_id,),
                 ).fetchone()
-                min_id = int(first_pos["id"]) if first_pos else 0
-                start_clause = ""
-                start_params = ()
                 drv_start_clause = ""
                 drv_start_params = ()
                 window_start = str(first_pos["date"]) if first_pos and first_pos["date"] else None
 
-            span = max(1, max_pos_id - min_id + 1)
-            step = 1 if span <= _REGEN_TARGET_POINTS else max(1, span // _REGEN_TARGET_POINTS)
-            step_clause = "AND (p.id % ? = 0)" if step > 1 else ""
-            step_params: tuple[Any, ...] = (step,) if step > 1 else ()
-
-            sql = f"""
-                WITH seq AS (
-                    SELECT
-                        p.drive_id,
-                        julianday(p.date) * 86400.0 AS ts_s,
-                        p.power,
-                        COALESCE(p.outside_temp, d.outside_temp_avg) AS eff_temp,
-                        LAG(julianday(p.date) * 86400.0) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_ts_s,
-                        LAG(p.power) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_power,
-                        LAG(COALESCE(p.outside_temp, d.outside_temp_avg)) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_temp
-                    FROM positions p
-                    LEFT JOIN drives d ON p.drive_id = d.id
-                    WHERE p.car_id = ?
-                      {start_clause}
-                      AND p.drive_id IS NOT NULL
-                      AND p.power IS NOT NULL
-                      AND p.power BETWEEN -100 AND 300
-                      {step_clause}
-                )
-                SELECT
-                    COUNT(*) AS step_count,
-                    COUNT(DISTINCT drive_id) AS drive_count,
-                    SUM(CASE WHEN prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS regen_kwh,
-                    SUM(CASE WHEN prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS drive_output_kwh,
-                    SUM(CASE WHEN prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS regen_duration_sec,
-                    SUM(ts_s - prev_ts_s) AS total_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS warm_regen_kwh,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS warm_output_kwh,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS warm_regen_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 10.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS warm_total_duration_sec,
-                    SUM(CASE WHEN prev_temp < 0.0 THEN 1 ELSE 0 END) AS cold_steps,
-                    SUM(CASE WHEN prev_temp < 0.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS cold_regen_kwh,
-                    SUM(CASE WHEN prev_temp < 0.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS cold_output_kwh,
-                    SUM(CASE WHEN prev_temp < 0.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS cold_regen_duration_sec,
-                    SUM(CASE WHEN prev_temp < 0.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS cold_total_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 THEN 1 ELSE 0 END) AS cool_steps,
-                    SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS cool_regen_kwh,
-                    SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS cool_output_kwh,
-                    SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS cool_regen_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 0.0 AND prev_temp < 10.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS cool_total_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 THEN 1 ELSE 0 END) AS comfort_steps,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS comfort_regen_kwh,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS comfort_output_kwh,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS comfort_regen_duration_sec,
-                    SUM(CASE WHEN prev_temp >= 10.0 AND prev_temp <= 30.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS comfort_total_duration_sec,
-                    SUM(CASE WHEN prev_temp > 30.0 THEN 1 ELSE 0 END) AS hot_steps,
-                    SUM(CASE WHEN prev_temp > 30.0 AND prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS hot_regen_kwh,
-                    SUM(CASE WHEN prev_temp > 30.0 AND prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS hot_output_kwh,
-                    SUM(CASE WHEN prev_temp > 30.0 AND prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS hot_regen_duration_sec,
-                    SUM(CASE WHEN prev_temp > 30.0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS hot_total_duration_sec
-                FROM seq
-                WHERE prev_ts_s IS NOT NULL
-                  AND (ts_s - prev_ts_s) > 0.0
-                  AND (ts_s - prev_ts_s) <= ?
-            """
-            r = conn.execute(sql, (car_id,) + start_params + step_params + (_REGEN_DT_CAP_SECONDS,)).fetchone()
-
             drv_rows = conn.execute(
                 f"""
-                SELECT distance, start_rated_range_km, end_rated_range_km
+                SELECT id, distance, start_rated_range_km, end_rated_range_km
                 FROM drives
                 WHERE car_id = ?
                   {drv_start_clause}
-                  AND distance IS NOT NULL AND distance > 0.5
                 """,
                 (car_id,) + drv_start_params,
             ).fetchall()
+
+            win_drive_ids: set[int] = set()
             r_used_sum = 0.0
             r_dist_sum = 0.0
             tot_dist_sum = 0.0
             for dr in drv_rows:
-                d_val = float(dr["distance"])
-                tot_dist_sum += d_val
-                if dr["start_rated_range_km"] is not None and dr["end_rated_range_km"] is not None:
-                    ru = float(dr["start_rated_range_km"]) - float(dr["end_rated_range_km"])
-                    if ru > 0.1:
-                        r_used_sum += ru
-                        r_dist_sum += d_val
+                win_drive_ids.add(int(dr["id"]))
+                if dr["distance"] is not None and float(dr["distance"]) > 0.5:
+                    d_val = float(dr["distance"])
+                    tot_dist_sum += d_val
+                    if dr["start_rated_range_km"] is not None and dr["end_rated_range_km"] is not None:
+                        ru = float(dr["start_rated_range_km"]) - float(dr["end_rated_range_km"])
+                        if ru > 0.1:
+                            r_used_sum += ru
+                            r_dist_sum += d_val
             drives_avg_wh = (
                 (r_used_sum * efficiency * 1000.0) / r_dist_sum
                 if r_dist_sum > 0.1
                 else None
             )
 
+            target_dids = win_drive_ids if days_norm > 0 else set(per_drive.keys())
+            tot = [0.0] * 29
+            drv_cnt = 0
+            for did in target_dids:
+                vec = per_drive.get(did)
+                if vec is None or vec[0] <= 0:
+                    continue
+                drv_cnt += 1
+                for j in range(29):
+                    tot[j] += vec[j]
+
+            eff_step = 1 if (days_norm == 30 and store.get("recent_30d_exact_cutoff")) else int(store["sampling_step"])
             cached_raw = {
-                "step_count": int(r["step_count"] or 0) if r else 0,
-                "drive_count": int(r["drive_count"] or 0) if r else 0,
-                "sampling_step": step,
+                "step_count": int(round(tot[0])),
+                "drive_count": drv_cnt,
+                "sampling_step": eff_step,
                 "window_start": window_start,
                 "window_end": end_str,
-                "regen_kwh": float(r["regen_kwh"] or 0.0) if r else 0.0,
-                "drive_output_kwh": float(r["drive_output_kwh"] or 0.0) if r else 0.0,
-                "regen_duration_sec": float(r["regen_duration_sec"] or 0.0) if r else 0.0,
-                "total_duration_sec": float(r["total_duration_sec"] or 0.0) if r else 0.0,
-                "warm_regen_kwh": float(r["warm_regen_kwh"] or 0.0) if r else 0.0,
-                "warm_output_kwh": float(r["warm_output_kwh"] or 0.0) if r else 0.0,
-                "warm_regen_duration_sec": float(r["warm_regen_duration_sec"] or 0.0) if r else 0.0,
-                "warm_total_duration_sec": float(r["warm_total_duration_sec"] or 0.0) if r else 0.0,
+                "regen_kwh": tot[1],
+                "drive_output_kwh": tot[2],
+                "regen_duration_sec": tot[3],
+                "total_duration_sec": tot[4],
+                "warm_regen_kwh": tot[5],
+                "warm_output_kwh": tot[6],
+                "warm_regen_duration_sec": tot[7],
+                "warm_total_duration_sec": tot[8],
                 "zone_stats": {
-                    k: {
-                        "steps": int(r[f"{k}_steps"] or 0) if r else 0,
-                        "regen_kwh": float(r[f"{k}_regen_kwh"] or 0.0) if r else 0.0,
-                        "output_kwh": float(r[f"{k}_output_kwh"] or 0.0) if r else 0.0,
-                        "regen_dur": float(r[f"{k}_regen_duration_sec"] or 0.0) if r else 0.0,
-                        "total_dur": float(r[f"{k}_total_duration_sec"] or 0.0) if r else 0.0,
-                    }
-                    for k in ("cold", "cool", "comfort", "hot")
+                    "cold": {"steps": int(round(tot[9])), "regen_kwh": tot[10], "output_kwh": tot[11], "regen_dur": tot[12], "total_dur": tot[13]},
+                    "cool": {"steps": int(round(tot[14])), "regen_kwh": tot[15], "output_kwh": tot[16], "regen_dur": tot[17], "total_dur": tot[18]},
+                    "comfort": {"steps": int(round(tot[19])), "regen_kwh": tot[20], "output_kwh": tot[21], "regen_dur": tot[22], "total_dur": tot[23]},
+                    "hot": {"steps": int(round(tot[24])), "regen_kwh": tot[25], "output_kwh": tot[26], "regen_dur": tot[27], "total_dur": tot[28]},
                 },
                 "total_distance_km": tot_dist_sum,
                 "drives_avg_wh_per_km": drives_avg_wh,
@@ -10325,32 +11055,27 @@ def get_regen_breakdowns(
     timezone: str = "Asia/Shanghai",
     months: int = 12,
 ) -> dict[str, Any]:
-    """Single-pass per-drive regen integration aggregated into temperature buckets & rolling months.
+    """Per-drive regen integration aggregated into temperature buckets & rolling months.
 
+    Reuses the unified per-drive incremental persistent store so breakdowns cost <5ms.
     Aligns strictly with get_temperature_efficiency() (drives.distance > 0.5, drives.outside_temp_avg
     not NULL) and get_monthly_efficiency() (drives.distance > 0.5, local YYYY-MM of start_date).
     """
     t0 = time.perf_counter()
     num_months = max(1, min(int(months), 60))
 
-    max_drv_row = conn.execute(
-        "SELECT MAX(id) AS max_id FROM drives WHERE car_id = ? AND end_date IS NOT NULL",
-        (car_id,),
-    ).fetchone()
-    max_drive_id = int(max_drv_row["max_id"] or 0) if max_drv_row else 0
-
-    latest_pos = conn.execute(
-        "SELECT id, date FROM positions WHERE car_id = ? ORDER BY date DESC LIMIT 1",
-        (car_id,),
-    ).fetchone()
-    max_pos_id = int(latest_pos["id"]) if latest_pos else 0
+    fp = _get_completed_drives_fingerprint(conn, car_id)
+    drv_pos_sig = _get_latest_drive_pos_sig(conn, car_id, fp["max_completed_drive_id"])
 
     cache_key = (
         _get_db_cache_identity(conn),
         int(car_id),
         str(timezone),
-        max_drive_id,
-        max_pos_id,
+        fp["completed_drive_count"],
+        fp["min_completed_drive_id"],
+        fp["max_completed_drive_id"],
+        fp["latest_completed_end_date"],
+        drv_pos_sig,
     )
 
     cached_raw: dict[str, Any] | None = None
@@ -10362,7 +11087,9 @@ def get_regen_breakdowns(
     cache_hit = cached_raw is not None
 
     if cached_raw is None:
-        if not latest_pos:
+        store = _load_or_build_regen_store(conn, car_id, fp, drv_pos_sig)
+        store_per_drive: dict[int, list[float]] = store["per_drive"]
+        if not store_per_drive:
             cached_raw = {
                 "sampling_step": 1,
                 "step_count": 0,
@@ -10372,16 +11099,6 @@ def get_regen_breakdowns(
                 "latest_ym": None,
             }
         else:
-            first_pos = conn.execute(
-                "SELECT id FROM positions WHERE car_id = ? ORDER BY date ASC LIMIT 1",
-                (car_id,),
-            ).fetchone()
-            min_id = int(first_pos["id"]) if first_pos else 0
-            span = max(1, max_pos_id - min_id + 1)
-            step = 1 if span <= _REGEN_TARGET_POINTS else max(1, span // _REGEN_TARGET_POINTS)
-            step_clause = "AND (p.id % ? = 0)" if step > 1 else ""
-            step_params: tuple[Any, ...] = (step,) if step > 1 else ()
-
             drv_rows = conn.execute(
                 """
                 SELECT id, start_date, outside_temp_avg
@@ -10393,70 +11110,34 @@ def get_regen_breakdowns(
                 """,
                 (car_id,),
             ).fetchall()
+            tz_obj = _get_tz(timezone)
             drive_meta: dict[int, tuple[str, float | None]] = {}
             latest_ym: tuple[int, int] | None = None
             for dr in drv_rows:
-                local_iso = _to_local_iso(dr["start_date"], timezone)
-                if not local_iso or len(local_iso) < 7:
+                s_dt = _parse_utc(dr["start_date"])
+                if s_dt is None:
                     continue
-                ym = local_iso[:7]
-                try:
-                    yy, mm = int(ym[:4]), int(ym[5:7])
-                except (TypeError, ValueError):
-                    continue
+                loc_dt = s_dt.astimezone(tz_obj)
+                yy, mm = loc_dt.year, loc_dt.month
+                ym = f"{yy:04d}-{mm:02d}"
                 if latest_ym is None or (yy, mm) > latest_ym:
                     latest_ym = (yy, mm)
                 ot = float(dr["outside_temp_avg"]) if dr["outside_temp_avg"] is not None else None
                 drive_meta[int(dr["id"])] = (ym, ot)
 
-            sql = f"""
-                WITH seq AS (
-                    SELECT
-                        p.drive_id,
-                        julianday(p.date) * 86400.0 AS ts_s,
-                        p.power,
-                        LAG(julianday(p.date) * 86400.0) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_ts_s,
-                        LAG(p.power) OVER (PARTITION BY p.drive_id ORDER BY p.date, p.id) AS prev_power
-                    FROM positions p
-                    INNER JOIN drives d ON p.drive_id = d.id
-                    WHERE p.car_id = ?
-                      AND d.distance IS NOT NULL AND d.distance > 0.5
-                      AND p.drive_id IS NOT NULL
-                      AND p.power IS NOT NULL
-                      AND p.power BETWEEN -100 AND 300
-                      {step_clause}
-                )
-                SELECT
-                    drive_id,
-                    COUNT(*) AS step_count,
-                    SUM(CASE WHEN prev_power < 0 THEN (-prev_power) * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS regen_kwh,
-                    SUM(CASE WHEN prev_power > 0 THEN prev_power * (ts_s - prev_ts_s) / 3600.0 ELSE 0.0 END) AS drive_output_kwh,
-                    SUM(CASE WHEN prev_power < 0 THEN (ts_s - prev_ts_s) ELSE 0.0 END) AS regen_duration_sec,
-                    SUM(ts_s - prev_ts_s) AS total_duration_sec
-                FROM seq
-                WHERE prev_ts_s IS NOT NULL
-                  AND (ts_s - prev_ts_s) > 0.0
-                  AND (ts_s - prev_ts_s) <= ?
-                GROUP BY drive_id
-            """
-            rows = conn.execute(sql, (car_id,) + step_params + (_REGEN_DT_CAP_SECONDS,)).fetchall()
-
             per_drive: dict[int, tuple[float, float, float, float, int]] = {}
             total_steps = 0
-            for r in rows:
-                did = int(r["drive_id"])
-                sc = int(r["step_count"] or 0)
+            for did, vec in store_per_drive.items():
+                if did not in drive_meta:
+                    continue
+                sc = int(round(vec[0]))
+                if sc <= 0:
+                    continue
                 total_steps += sc
-                per_drive[did] = (
-                    float(r["regen_kwh"] or 0.0),
-                    float(r["drive_output_kwh"] or 0.0),
-                    float(r["regen_duration_sec"] or 0.0),
-                    float(r["total_duration_sec"] or 0.0),
-                    sc,
-                )
+                per_drive[did] = (vec[1], vec[2], vec[3], vec[4], sc)
 
             cached_raw = {
-                "sampling_step": step,
+                "sampling_step": int(store["sampling_step"]),
                 "step_count": total_steps,
                 "drive_count": len(per_drive),
                 "per_drive": per_drive,
