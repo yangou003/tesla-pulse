@@ -975,6 +975,56 @@ def get_overview(
     ).fetchone()
 
     latest_pos_date = pos_row["date"] if pos_row else None
+    effective_telemetry_date = latest_pos_date
+
+    # O(log N) lookup of the latest charge sample across ANY recent session (open or just-closed)
+    latest_chg_proc = conn.execute(
+        """
+        SELECT id, start_date, end_date, charge_energy_added
+        FROM charging_processes
+        WHERE car_id = ?
+        ORDER BY start_date DESC, id DESC
+        LIMIT 1
+        """,
+        (car_id,),
+    ).fetchone()
+    latest_any_chg_pt = None
+    if latest_chg_proc is not None:
+        latest_any_chg_pt = conn.execute(
+            """
+            SELECT date, charger_power, charge_energy_added,
+                   battery_level, usable_battery_level,
+                   rated_battery_range_km, ideal_battery_range_km,
+                   outside_temp, battery_heater_on
+            FROM charges
+            WHERE charging_process_id = ?
+            ORDER BY date DESC, id DESC
+            LIMIT 1
+            """,
+            (latest_chg_proc["id"],),
+        ).fetchone()
+
+    chg_pt_is_newer = bool(
+        latest_any_chg_pt is not None
+        and latest_any_chg_pt["date"]
+        and (latest_pos_date is None or str(latest_any_chg_pt["date"]) > str(latest_pos_date))
+    )
+    eff_bat_level = (
+        int(latest_any_chg_pt["battery_level"])
+        if (chg_pt_is_newer and latest_any_chg_pt["battery_level"] is not None)
+        else (pos_row["battery_level"] if pos_row else None)
+    )
+    eff_usable_level = (
+        int(latest_any_chg_pt["usable_battery_level"])
+        if (chg_pt_is_newer and latest_any_chg_pt["usable_battery_level"] is not None)
+        else (pos_row["usable_battery_level"] if pos_row else None)
+    )
+    eff_rated_range = (
+        float(latest_any_chg_pt["rated_battery_range_km"])
+        if (chg_pt_is_newer and latest_any_chg_pt["rated_battery_range_km"] is not None)
+        else (pos_row["rated_battery_range_km"] if pos_row else None)
+    )
+
     latest_pos_dt = _parse_utc(latest_pos_date) if latest_pos_date else None
     pos_cutoff_30d = (
         (latest_pos_dt - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1053,23 +1103,23 @@ def get_overview(
             recent_wh_per_km = (efficiency * 1000.0) if efficiency > 0 else 155.0
 
         usable_soc = (
-            pos_row["usable_battery_level"]
-            if pos_row["usable_battery_level"] is not None
-            else pos_row["battery_level"]
+            eff_usable_level
+            if eff_usable_level is not None
+            else eff_bat_level
         )
         cap_kwh = _get_usable_capacity_kwh(
             conn,
             car_id,
             efficiency,
-            rated_range_km=pos_row["rated_battery_range_km"],
-            battery_level=pos_row["battery_level"],
+            rated_range_km=eff_rated_range,
+            battery_level=eff_bat_level,
         )
         if usable_soc is not None and float(usable_soc) >= 0:
             rem_kwh = (float(usable_soc) / 100.0) * cap_kwh
             est_range_km = round((rem_kwh * 1000.0) / recent_wh_per_km, 1)
             est_range_source = "estimated"
-        elif pos_row["rated_battery_range_km"] is not None and float(pos_row["rated_battery_range_km"]) > 0:
-            rem_kwh = float(pos_row["rated_battery_range_km"]) * efficiency
+        elif eff_rated_range is not None and float(eff_rated_range) > 0:
+            rem_kwh = float(eff_rated_range) * efficiency
             est_range_km = round((rem_kwh * 1000.0) / recent_wh_per_km, 1)
             est_range_source = "estimated"
 
@@ -1338,6 +1388,34 @@ def get_overview(
     cur_bat = pos_row["battery_level"] if (pos_row and pos_row["battery_level"] is not None) else None
     cur_usable = pos_row["usable_battery_level"] if (pos_row and pos_row["usable_battery_level"] is not None) else None
 
+    # Timestamp-based merge: NEVER let a stale pre-charge positions row override a newer charges sample
+    # (applies both while charging AND immediately after charging finishes / transitions to online).
+    if chg_pt_is_newer and latest_any_chg_pt is not None:
+        chg_pt_date = latest_any_chg_pt["date"]
+        effective_telemetry_date = chg_pt_date
+        latest_status["date"] = chg_pt_date
+        latest_status["date_local"] = _to_local_iso(chg_pt_date, timezone)
+        if latest_any_chg_pt["battery_level"] is not None:
+            latest_status["battery_level"] = int(latest_any_chg_pt["battery_level"])
+            cur_bat = latest_status["battery_level"]
+        if latest_any_chg_pt["usable_battery_level"] is not None:
+            latest_status["usable_battery_level"] = int(latest_any_chg_pt["usable_battery_level"])
+            cur_usable = latest_status["usable_battery_level"]
+        if latest_any_chg_pt["rated_battery_range_km"] is not None:
+            latest_status["rated_battery_range_km"] = round(float(latest_any_chg_pt["rated_battery_range_km"]), 1)
+        if latest_any_chg_pt["ideal_battery_range_km"] is not None:
+            latest_status["ideal_battery_range_km"] = round(float(latest_any_chg_pt["ideal_battery_range_km"]), 1)
+        if latest_any_chg_pt["outside_temp"] is not None:
+            latest_status["outside_temp"] = latest_any_chg_pt["outside_temp"]
+            latest_status["outside_temp_updated_at"] = chg_pt_date
+            latest_status["outside_temp_updated_at_local"] = _to_local_iso(chg_pt_date, timezone)
+            latest_status["outside_temp_is_fallback"] = False
+            latest_status["temp_updated_at"] = chg_pt_date
+            latest_status["temp_updated_at_local"] = _to_local_iso(chg_pt_date, timezone)
+            latest_status["temp_is_fallback"] = False
+        if latest_any_chg_pt["battery_heater_on"] is not None:
+            latest_status["battery_heater_on"] = bool(latest_any_chg_pt["battery_heater_on"])
+
     if cur_state == "charging":
         open_chg = conn.execute(
             """
@@ -1550,11 +1628,23 @@ def get_overview(
                     park_start_usable = int(fb_park["usable_battery_level"])
 
         park_dt = _parse_utc(park_ts)
+        # Anti-time-regression guard: never compute parked drain or duration from a stale telemetry
+        # frame whose timestamp is earlier than or equal to the last drive/charge end timestamp.
+        telemetry_is_post_event = bool(
+            park_ts
+            and effective_telemetry_date
+            and str(effective_telemetry_date) > str(park_ts)
+        )
         if park_dt is not None:
-            parked_duration_min = max(0, int((anchor_utc - park_dt).total_seconds() // 60))
             parked_since_local = _to_local_iso(park_ts, timezone)
+            if telemetry_is_post_event:
+                parked_duration_min = max(0, int((anchor_utc - park_dt).total_seconds() // 60))
+            else:
+                parked_duration_min = 0
 
-        if cur_bat is not None and park_start_soc is not None:
+        if not telemetry_is_post_event:
+            parked_soc_delta_pct = 0
+        elif cur_bat is not None and park_start_soc is not None:
             parked_soc_delta_pct = int(cur_bat) - int(park_start_soc)
 
         cur_gap = max(0, int(cur_bat) - int(cur_usable)) if (cur_bat is not None and cur_usable is not None) else 0

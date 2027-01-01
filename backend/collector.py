@@ -2964,6 +2964,105 @@ class TeslaCollector:
                     """,
                     (day, self._car_id, energy_added, cost, duration_min),
                 )
+                # Sync a silent post-charge positions snapshot (drive_id = NULL) so positions
+                # watermark never lags behind charges after transitioning back to online.
+                try:
+                    last_chg_sample = self._conn.execute(
+                        """
+                        SELECT battery_level, usable_battery_level, rated_battery_range_km,
+                               ideal_battery_range_km, outside_temp, battery_heater_on
+                        FROM charges
+                        WHERE charging_process_id = ?
+                        ORDER BY date DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (c["id"],),
+                    ).fetchone()
+                    last_pos_ref = self._conn.execute(
+                        """
+                        SELECT odometer, latitude, longitude, inside_temp, is_climate_on,
+                               tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr
+                        FROM positions
+                        WHERE car_id = ? AND date <= ?
+                        ORDER BY date DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (self._car_id, end_iso),
+                    ).fetchone()
+                    snap_bat = (
+                        c.get("end_battery_level")
+                        if c.get("end_battery_level") is not None
+                        else (last_chg_sample["battery_level"] if last_chg_sample else (pos.get("battery_level") if pos else None))
+                    )
+                    snap_usable = (
+                        last_chg_sample["usable_battery_level"]
+                        if (last_chg_sample and last_chg_sample["usable_battery_level"] is not None)
+                        else (pos.get("usable_battery_level") if pos else None)
+                    )
+                    snap_rated = (
+                        c.get("end_rated_range_km")
+                        if c.get("end_rated_range_km") is not None
+                        else (last_chg_sample["rated_battery_range_km"] if last_chg_sample else (pos.get("rated_battery_range_km") if pos else None))
+                    )
+                    snap_ideal = (
+                        c.get("end_ideal_range_km")
+                        if c.get("end_ideal_range_km") is not None
+                        else (last_chg_sample["ideal_battery_range_km"] if last_chg_sample else (pos.get("ideal_battery_range_km") if pos else None))
+                    )
+                    snap_out = (
+                        pos.get("outside_temp")
+                        if (pos and pos.get("outside_temp") is not None)
+                        else (last_chg_sample["outside_temp"] if last_chg_sample else None)
+                    )
+                    snap_in = (
+                        pos.get("inside_temp")
+                        if (pos and pos.get("inside_temp") is not None)
+                        else (last_pos_ref["inside_temp"] if last_pos_ref else None)
+                    )
+                    snap_odo = (
+                        pos.get("odometer")
+                        if (pos and pos.get("odometer") is not None)
+                        else (last_pos_ref["odometer"] if last_pos_ref else None)
+                    )
+                    snap_lat = c_lat if c_lat is not None else (last_pos_ref["latitude"] if last_pos_ref else None)
+                    snap_lng = c_lng if c_lng is not None else (last_pos_ref["longitude"] if last_pos_ref else None)
+                    snap_heater = (
+                        last_chg_sample["battery_heater_on"]
+                        if (last_chg_sample and last_chg_sample["battery_heater_on"] is not None)
+                        else (pos.get("battery_heater_on") if pos else None)
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO positions (
+                            date, car_id, drive_id, latitude, longitude, speed, power, odometer,
+                            battery_level, usable_battery_level,
+                            rated_battery_range_km, ideal_battery_range_km,
+                            outside_temp, inside_temp, is_climate_on, battery_heater_on,
+                            tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr
+                        ) VALUES (?, ?, NULL, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            end_iso,
+                            self._car_id,
+                            snap_lat,
+                            snap_lng,
+                            snap_odo,
+                            snap_bat,
+                            snap_usable,
+                            snap_rated,
+                            snap_ideal,
+                            snap_out,
+                            snap_in,
+                            pos.get("is_climate_on") if pos else (last_pos_ref["is_climate_on"] if last_pos_ref else None),
+                            snap_heater,
+                            last_pos_ref["tpms_pressure_fl"] if last_pos_ref else None,
+                            last_pos_ref["tpms_pressure_fr"] if last_pos_ref else None,
+                            last_pos_ref["tpms_pressure_rl"] if last_pos_ref else None,
+                            last_pos_ref["tpms_pressure_rr"] if last_pos_ref else None,
+                        ),
+                    )
+                except Exception as snap_exc:
+                    logger.warning("Post-charge positions snapshot skipped: %s", snap_exc)
                 self._conn.commit()
         if energy_added > 0 or duration_min >= 1:
             self._emit_notify(
