@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import socket
 import sqlite3
 import time
 import zlib
@@ -45,9 +46,41 @@ DRIVING_DISCONNECT_GRACE_SEC = 180.0
 DRIVING_GRACE_ONLINE_RETRY_SEC = 7.0   # light probe says "online": retry vehicle_data quickly
 DRIVING_GRACE_OFFLINE_PROBE_SEC = 12.0  # light probe says "offline": light probes only
 
-_NETWORK_ERRORS: tuple[type[BaseException], ...] = (asyncio.TimeoutError, ConnectionError, TimeoutError)
+_NETWORK_ERRORS: tuple[type[BaseException], ...] = (
+    asyncio.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+    socket.gaierror,
+)
 if httpx is not None:  # pragma: no branch
     _NETWORK_ERRORS = _NETWORK_ERRORS + (httpx.TransportError,)
+
+_TRANSIENT_NET_ERROR_ESCALATION_THRESHOLD = 3
+_TRANSIENT_NET_KEYWORDS: tuple[str, ...] = (
+    "temporary failure in name resolution",
+    "name or service not known",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "errno -3",
+    "errno -2",
+    "timed out",
+    "connection reset",
+    "connection refused",
+    "network is unreachable",
+    "remote protocol error",
+    "server disconnected",
+)
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True for transient DNS / socket / transport jitter errors."""
+    if isinstance(exc, _NETWORK_ERRORS):
+        return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and isinstance(cause, _NETWORK_ERRORS):
+        return True
+    msg = str(exc or "").lower()
+    return any(kw in msg for kw in _TRANSIENT_NET_KEYWORDS)
 
 _SCHEME_HTTPS = "https"
 _SCHEME_WSS = "wss"
@@ -3392,6 +3425,7 @@ class TeslaCollector:
             # Fall through to fetch full vehicle_data because vehicle is confirmed online
 
         # 1. asleep / offline / suspending: NEVER call vehicle_data! Only /api/1/vehicles
+        woke_from_sleep_state: str | None = None
         if self._state in ("asleep", "offline", "suspending"):
             vehicle = await self._fetch_vehicle_list_item()
             if vehicle is None:
@@ -3454,6 +3488,10 @@ class TeslaCollector:
                 return self.asleep_poll_interval
 
             # Vehicle woke up externally while we only ran light checks -> mark pending audit
+            # and fall through to fetch the first vehicle_data frame immediately (no 15s blind wait).
+            # Defer recording "online" state until the first frame succeeds so stale light-probe
+            # cache (immediate HTTP 408) produces zero state oscillation or phantom online rows.
+            woke_from_sleep_state = self._state
             self._pending_external_wake = {
                 "start_time": _utc_now_iso(),
                 "prev_state": self._state,
@@ -3462,8 +3500,6 @@ class TeslaCollector:
             }
             self._idle_started_at = None
             self._idle_seconds = 0.0
-            self._record_state_transition("online", reason="vehicle online in /api/1/vehicles")
-            return self.online_poll_interval
 
         # 2. Active states (online / driving / charging / updating): poll vehicle_data
         in_drive_grace = self._state == "driving" and self._active_drive is not None
@@ -3475,6 +3511,8 @@ class TeslaCollector:
             vdata = await self._fetch_vehicle_data()
         except _NETWORK_ERRORS as exc:
             if not in_drive_grace:
+                if woke_from_sleep_state is not None:
+                    self._pending_external_wake = None
                 raise
             p_state = await self._probe_light_state()
             wait = await self._driving_disconnect_decide(p_state, f"network:{type(exc).__name__}")
@@ -3539,6 +3577,10 @@ class TeslaCollector:
                 reason="vehicle_data HTTP 408 confirmed via light probe",
             )
             return self.asleep_poll_interval
+        except Exception:
+            if woke_from_sleep_state is not None:
+                self._pending_external_wake = None
+            raise
         if self._driving_disconnect_since is not None:
             lost_s = time.monotonic() - self._driving_disconnect_since
             self._driving_disconnect_since = None
@@ -3583,6 +3625,9 @@ class TeslaCollector:
             self._last_block_reasons = ()
             self._record_state_transition(top_state, reason="vehicle reported asleep/offline")
             return self.asleep_poll_interval
+
+        if woke_from_sleep_state is not None:
+            self._record_state_transition("online", reason="vehicle online in /api/1/vehicles")
 
         pos = self._extract_position(vdata)
         if pos.get("battery_level") is not None:
@@ -3862,6 +3907,41 @@ class TeslaCollector:
 
         return self.online_poll_interval
 
+    def _handle_poll_exception(self, exc: Exception) -> float:
+        """Classify poll loop exceptions: downgrade transient DNS/network jitter to WARNING
+        until consecutive failures reach threshold, without ever altering vehicle sleep state."""
+        self._consecutive_poll_errors += 1
+        sanitized = self._sanitize_text(str(exc))
+        is_transient = _is_transient_network_error(exc)
+        if is_transient and self._consecutive_poll_errors < _TRANSIENT_NET_ERROR_ESCALATION_THRESHOLD:
+            self._log_event(
+                "WARNING",
+                "poll_transient_error",
+                (
+                    f"短暂网络/DNS 抖动（第 {self._consecutive_poll_errors}/"
+                    f"{_TRANSIENT_NET_ERROR_ESCALATION_THRESHOLD} 次），已自动退避重试（不唤醒车辆）: {exc}"
+                ),
+            )
+            return self.asleep_poll_interval
+
+        self._last_error = sanitized
+        if is_transient:
+            self._log_event(
+                "ERROR",
+                "poll_error",
+                f"网络/DNS 连续异常（第 {self._consecutive_poll_errors} 次）: {exc}",
+            )
+        else:
+            self._log_event("ERROR", "poll_error", f"Collector poll error: {exc}")
+        if self._consecutive_poll_errors >= _TRANSIENT_NET_ERROR_ESCALATION_THRESHOLD:
+            self._emit_notify(
+                "on_collector_error",
+                error_kind="poll_error",
+                summary=self._last_error,
+                count=self._consecutive_poll_errors,
+            )
+        return self.asleep_poll_interval
+
     async def _poll_loop(self) -> None:
         while self._running:
             try:
@@ -3890,17 +3970,7 @@ class TeslaCollector:
                 # Permanently halted until user updates Refresh Token
                 next_wait = 5.0
             except Exception as exc:
-                self._last_error = self._sanitize_text(str(exc))
-                self._consecutive_poll_errors += 1
-                self._log_event("ERROR", "poll_error", f"Collector poll error: {exc}")
-                if self._consecutive_poll_errors >= 3:
-                    self._emit_notify(
-                        "on_collector_error",
-                        error_kind="poll_error",
-                        summary=self._last_error,
-                        count=self._consecutive_poll_errors,
-                    )
-                next_wait = self.asleep_poll_interval
+                next_wait = self._handle_poll_exception(exc)
 
             self._wakeup_event.clear()
             try:

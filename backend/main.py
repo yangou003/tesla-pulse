@@ -1496,6 +1496,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_get_ota_notes(
         version: str,
         refresh: int = Query(default=0, ge=0, le=1),
+        car_id: int | None = Query(default=None, ge=1),
+        prev_version: str | None = Query(default=None),
         user: str = Depends(_require_user),
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
@@ -1506,6 +1508,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                     version=version,
                     refresh=bool(refresh),
                     db_path=cfg.db_path,
+                    car_id=car_id,
+                    prev_version=prev_version,
                 )
             finally:
                 c.close()

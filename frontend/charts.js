@@ -16,6 +16,8 @@ export const SEMANTIC_COLORS = Object.freeze({
   cold_lock: '#06b6d4',       // 低温锁电
   alert: '#ef4444',           // 异常告警 / 真实高危掉电
   app_wake: '#84cc16',        // App/偶发无掉电唤醒（青柠黄绿，与哨兵紫彻底区分）
+  ota_update: '#6366f1',      // OTA 系统更新（靛蓝）
+  short_move: '#0ea5e9',      // 短时用车/挪车（天蓝）
   overheat: '#ec4899',        // 座舱过热保护
 });
 

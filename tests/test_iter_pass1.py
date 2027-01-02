@@ -657,13 +657,15 @@ class IterPass1AnalyticsTests(unittest.TestCase):
         self.assertEqual([h["title"] for h in n_26_200["highlights"]], ["智能导航"])
 
         n_26_300 = ota_notes.fetch_or_get_ota_notes(self.conn, "2026.26.300.12", refresh=False, db_path=self.db_path)
+        self.assertEqual(n_26_300["prev_version"], "2026.26.200.11")
+        # Interval (2026.26.200.11, 2026.26.300.12]: only 2026.26.300.12 is strictly newer; 2026.26.6 & 2026.14.* collapse
         self.assertEqual(
             [h["title"] for h in n_26_300["highlights"] if not h.get("is_earlier_bundle")],
-            ["安全改进", "智能导航"],
+            ["安全改进"],
         )
         self.assertEqual(
             [h["title"] for h in n_26_300["highlights"] if h.get("is_earlier_bundle")],
-            ["豆包助手", "宠物模式"],
+            ["智能导航", "豆包助手", "宠物模式"],
         )
 
         # Permanent add-only check: future sync must NOT overwrite already-archived 2026.14.13

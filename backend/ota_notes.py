@@ -73,13 +73,180 @@ def _clean_version(raw: str | None) -> str:
     return s.split()[0].strip().lstrip("vV").strip()
 
 
-def _version_tuple(ver: str) -> tuple[int, ...]:
+def parse_tesla_version(ver: str | None) -> tuple[int, ...]:
+    """Parse a Tesla firmware version string (including hash suffixes) into an int tuple."""
+    cleaned = _clean_version(ver)
+    if not cleaned:
+        return ()
     nums: list[int] = []
-    for part in _clean_version(ver).split("."):
+    for part in cleaned.split("."):
         m = re.match(r"(\d+)", part)
-        if m:
-            nums.append(int(m.group(1)))
+        if not m:
+            break
+        nums.append(int(m.group(1)))
     return tuple(nums)
+
+
+def _version_tuple(ver: str) -> tuple[int, ...]:
+    return parse_tesla_version(ver)
+
+
+def compare_tesla_versions(
+    a: str | tuple[int, ...] | None,
+    b: str | tuple[int, ...] | None,
+) -> int:
+    """Compare two Tesla multi-segment versions by zero-padded integer tuples.
+
+    Returns -1 if a < b, 0 if a == b, +1 if a > b.
+    """
+    ta = a if isinstance(a, tuple) else parse_tesla_version(a)
+    tb = b if isinstance(b, tuple) else parse_tesla_version(b)
+    max_len = max(len(ta), len(tb))
+    if max_len == 0:
+        return 0
+    pa = ta + (0,) * (max_len - len(ta))
+    pb = tb + (0,) * (max_len - len(tb))
+    if pa < pb:
+        return -1
+    if pa > pb:
+        return 1
+    return 0
+
+
+def resolve_prev_installed_version(
+    conn: sqlite3.Connection,
+    version: str,
+    car_id: int | None = None,
+) -> str | None:
+    """Look up the immediately preceding installed firmware version for the same vehicle."""
+    clean_target = _clean_version(version)
+    if not clean_target:
+        return None
+    try:
+        if car_id is not None:
+            rows = conn.execute(
+                """
+                SELECT car_id, version, start_date
+                FROM updates
+                WHERE car_id = ? AND version IS NOT NULL
+                ORDER BY start_date DESC, id DESC
+                """,
+                (int(car_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT car_id, version, start_date
+                FROM updates
+                WHERE version IS NOT NULL
+                ORDER BY start_date DESC, id DESC
+                """
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+
+    matched_idx: int | None = None
+    matched_car_id: int | None = None
+    for idx, r in enumerate(rows):
+        if _clean_version(str(r["version"] or "")) == clean_target:
+            matched_idx = idx
+            matched_car_id = int(r["car_id"]) if r["car_id"] is not None else None
+            break
+
+    if matched_idx is None:
+        return None
+
+    for r in rows[matched_idx + 1 :]:
+        if matched_car_id is not None and r["car_id"] is not None and int(r["car_id"]) != matched_car_id:
+            continue
+        prev_clean = _clean_version(str(r["version"] or ""))
+        if prev_clean and prev_clean != clean_target:
+            return prev_clean
+    return None
+
+
+def classify_ota_highlights(
+    highlights: list[dict[str, Any]],
+    current_version: str,
+    prev_version: str | None = None,
+) -> list[dict[str, Any]]:
+    """Tag each OTA highlight with `is_earlier_bundle` using cross-version interval rules.
+
+    - When `prev_version` is known and `prev_version < current_version`:
+      - Expand all sections with `prev_version < section_version <= current_version`.
+      - Collapse all sections with `section_version <= prev_version`.
+      - Same-branch minor upgrade fallback: if strict interval is empty, expand the closest
+        1 section in `current_version`'s main branch (or closest <= current_version) so the
+        modal body is never blank.
+    - When `prev_version` is absent (first record):
+      - Expand sections matching `current_version`'s major.minor branch, collapse older ones
+        (with non-empty fallback).
+    - Non-standard / unparseable section headings are kept expanded gracefully.
+    """
+    if not highlights:
+        return []
+
+    cur_t = parse_tesla_version(current_version)
+    prev_t = parse_tesla_version(prev_version) if prev_version else ()
+
+    tagged: list[tuple[dict[str, Any], tuple[int, ...], bool]] = []
+    use_interval = bool(cur_t and prev_t and compare_tesla_versions(prev_t, cur_t) < 0)
+
+    for item in highlights:
+        copied = dict(item)
+        sec_raw = str(copied.get("included_in") or "").strip()
+        sec_t = parse_tesla_version(sec_raw) if sec_raw else ()
+        if not cur_t or not sec_t:
+            is_earlier = False
+        elif use_interval:
+            cmp_prev = compare_tesla_versions(sec_t, prev_t)
+            cmp_cur = compare_tesla_versions(sec_t, cur_t)
+            if cmp_prev > 0 and cmp_cur <= 0:
+                is_earlier = False
+            elif cmp_prev <= 0:
+                is_earlier = True
+            else:
+                # Out-of-order / newer than current_version: keep visible rather than hiding
+                is_earlier = False
+        else:
+            if len(cur_t) >= 2 and len(sec_t) >= 2 and sec_t[:2] == cur_t[:2]:
+                is_earlier = False
+            else:
+                is_earlier = True
+        copied["is_earlier_bundle"] = is_earlier
+        tagged.append((copied, sec_t, is_earlier))
+
+    # Non-empty fallback (e.g. same-branch minor patch upgrade 2026.26.200.11 -> 2026.26.300.12)
+    if cur_t and all(is_ear for _, _, is_ear in tagged):
+        best_sec_t: tuple[int, ...] | None = None
+        if len(cur_t) >= 2:
+            same_branch = [st for _, st, _ in tagged if len(st) >= 2 and st[:2] == cur_t[:2]]
+            for st in same_branch:
+                if best_sec_t is None or compare_tesla_versions(st, best_sec_t) > 0:
+                    best_sec_t = st
+        if best_sec_t is None:
+            le_cur = [st for _, st, _ in tagged if st and compare_tesla_versions(st, cur_t) <= 0]
+            pool = le_cur if le_cur else [st for _, st, _ in tagged if st]
+            for st in pool:
+                if best_sec_t is None or compare_tesla_versions(st, best_sec_t) > 0:
+                    best_sec_t = st
+        if best_sec_t is not None:
+            new_tagged: list[tuple[dict[str, Any], tuple[int, ...], bool]] = []
+            for copied, sec_t, is_ear in tagged:
+                if sec_t and compare_tesla_versions(sec_t, best_sec_t) == 0:
+                    copied["is_earlier_bundle"] = False
+                    new_tagged.append((copied, sec_t, False))
+                else:
+                    new_tagged.append((copied, sec_t, is_ear))
+            tagged = new_tagged
+        else:
+            for copied, _, _ in tagged:
+                copied["is_earlier_bundle"] = False
+            return [c for c, _, _ in tagged]
+
+    primary = [c for c, _, is_ear in tagged if not is_ear]
+    earlier = [c for c, _, is_ear in tagged if is_ear]
+    return primary + earlier
 
 
 def _fallback_version_chain(clean_ver: str) -> list[str]:
@@ -860,6 +1027,7 @@ def _build_response_from_row(
     *,
     raw_version: str,
     cached: bool,
+    prev_version: str | None = None,
     fallback_version: str | None = None,
     fallback_note: str | None = None,
     error: str | None = None,
@@ -875,19 +1043,25 @@ def _build_response_from_row(
     if source == "tessie_zh" and highlights:
         highlights = _proxy_tessie_images(highlights)
 
+    clean_row_ver = str(row["version"])
+    clean_prev = _clean_version(prev_version) or None
+    if highlights:
+        highlights = classify_ota_highlights(highlights, clean_row_ver, clean_prev)
+
     resolved_fb_ver = fallback_version
     if not resolved_fb_ver and "fallback_version" in keys and row["fallback_version"]:
         resolved_fb_ver = str(row["fallback_version"])
     if is_fb and not resolved_fb_ver:
         url_ver = _extract_version_from_url(src_url)
-        resolved_fb_ver = url_ver if url_ver and url_ver != str(row["version"]) else _major_minor_version(str(row["version"]))
+        resolved_fb_ver = url_ver if url_ver and url_ver != clean_row_ver else _major_minor_version(clean_row_ver)
 
     if is_fb and not fallback_note:
         fallback_note = f"该维护小版本暂无完整独立说明，以下展示 {resolved_fb_ver or '主分支'} 主分支更新内容。"
 
     return {
-        "version": str(row["version"]),
+        "version": clean_row_ver,
         "raw_version": raw_version,
+        "prev_version": clean_prev,
         "title": row["title"],
         "release_date": row["release_date"],
         "highlights": highlights,
@@ -931,6 +1105,8 @@ def fetch_or_get_ota_notes(
     version: str,
     refresh: bool = False,
     db_path: str | Path | None = None,
+    car_id: int | None = None,
+    prev_version: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve OTA release notes:
     1. Valid cached row (official first; auto-upgrade legacy rows lacking image schema).
@@ -945,6 +1121,7 @@ def fetch_or_get_ota_notes(
         return {
             "version": "",
             "raw_version": raw_version,
+            "prev_version": None,
             "title": None,
             "release_date": None,
             "highlights": [],
@@ -962,6 +1139,8 @@ def fetch_or_get_ota_notes(
             "error": "版本号为空",
         }
 
+    resolved_prev = _clean_version(prev_version) or resolve_prev_installed_version(conn, clean_ver, car_id=car_id)
+
     existing = conn.execute(
         """
         SELECT version, title, release_date, highlights_json, source_url,
@@ -977,7 +1156,7 @@ def fetch_or_get_ota_notes(
     existing_source = str(existing["source"] or "") if existing is not None else ""
 
     if existing is not None and not refresh and existing_highlights and existing_has_imgs:
-        return _build_response_from_row(existing, raw_version=raw_version, cached=True)
+        return _build_response_from_row(existing, raw_version=raw_version, cached=True, prev_version=resolved_prev)
 
     # Step 1: Try official Tesla /release_notes sync ONLY when explicitly refreshing
     #         or when requesting a recent version that plausibly belongs to the official bundle.
@@ -998,7 +1177,7 @@ def fetch_or_get_ota_notes(
                 (clean_ver,),
             ).fetchone()
             if updated is not None and _parse_highlights_json(updated["highlights_json"]):
-                return _build_response_from_row(updated, raw_version=raw_version, cached=False)
+                return _build_response_from_row(updated, raw_version=raw_version, cached=False, prev_version=resolved_prev)
 
     # Step 2: Tessie Chinese fallback for older versions (text-only + lazy proxy images, hard 10s total budget)
     primary_url = TESSIE_ZH_URL_TEMPLATE.format(version=clean_ver)
@@ -1126,6 +1305,7 @@ def fetch_or_get_ota_notes(
             saved,
             raw_version=raw_version,
             cached=False,
+            prev_version=resolved_prev,
             fallback_version=fallback_version,
             fallback_note=fallback_note,
         )
@@ -1135,12 +1315,14 @@ def fetch_or_get_ota_notes(
             existing,
             raw_version=raw_version,
             cached=True,
+            prev_version=resolved_prev,
             error=last_error or "在线刷新失败，已保留历史缓存",
         )
 
     return {
         "version": clean_ver,
         "raw_version": raw_version,
+        "prev_version": resolved_prev,
         "title": exact_title or f"{clean_ver} 版本更新说明",
         "release_date": exact_release_date,
         "highlights": [],

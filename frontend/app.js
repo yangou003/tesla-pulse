@@ -2,7 +2,7 @@
  * Tesla Pulse — Main Frontend Application (ES6 Modular, Zero-Build)
  */
 
-import { MapAdapter } from '/static/map_adapter.js?v=20261231e';
+import { MapAdapter } from '/static/map_adapter.js?v=20270102c';
 import {
   SEMANTIC_COLORS,
   disposeChart,
@@ -24,7 +24,7 @@ import {
   renderTempEfficiencyChart,
   renderTpmsHistoryChart,
   resizeAllCharts,
-} from '/static/charts.js?v=20261231e';
+} from '/static/charts.js?v=20270102c';
 
 // ---------------------------------------------------------------------------
 // State & Utilities
@@ -5030,6 +5030,8 @@ function getAuditCategoryMeta() {
     charging: { label: '充电中', hint: '车辆正在交流慢充或直流快充，补充电池电量。', color: SEMANTIC_COLORS.charging, priority: 3 },
     sentry_mode: { label: '哨兵模式', hint: '开启哨兵监控导致的合法在线态（优先识别车机实测 sentry_mode 字段，历史数据对齐掉电归因功率推算），不视作异常未休眠，也不计入异常外部唤醒。', color: SEMANTIC_COLORS.sentry, priority: 2 },
     online: { label: '在线待机', hint: '车辆已唤醒且处于非哨兵停车待机状态（含采集器退让待睡阶段、预热前等待或远程查看）。', color: SEMANTIC_COLORS.online, priority: 2 },
+    ota_update: { label: 'OTA 系统更新', hint: '包含固件安装过程及升级开始前 5 分钟～完成后 30 分钟内的重启待睡窗口，属正常系统更新，不标红不扣分。', color: SEMANTIC_COLORS.ota_update, priority: 3 },
+    short_move: { label: '短时用车/挪车', hint: '检测到微小里程位移、短行程或车辆解锁/车门/车内有人等物理交互，属正常用车，不计入异常外部唤醒。', color: SEMANTIC_COLORS.short_move, priority: 3 },
     preheat_prep: { label: '远程预热/出行准备', hint: '包含空调/电池预热、车内有人或随后发车前的正常准备唤醒，属中性出行准备，不标红不扣分。', color: SEMANTIC_COLORS.preheat, priority: 3 },
     app_or_external_wake: { label: 'App/偶发唤醒（无掉电）', hint: '偶发（24h 内 ≤2 次）、短时（≤15 分钟）、白天非 00:00–06:00 且无掉电的短暂上线，属正常提醒，不标红不扣分（青柠黄绿，与哨兵紫彻底区分）。', color: SEMANTIC_COLORS.app_wake, priority: 3 },
     external_wake: { label: '异常外部唤醒', hint: '判定门槛：深夜 00:00–06:00 唤醒、24h 内高频 >2 次、清醒超过 15 分钟未睡，或伴随真实掉电（≥1%）。', color: SEMANTIC_COLORS.alert, priority: 5 },
@@ -5464,12 +5466,12 @@ function renderAuditTimelineContent(bodyEl, timeline) {
   const axisMid = !Number.isNaN(winStartMs) ? new Date(winStartMs + spanMs / 2).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
   const axisEnd = timeline.window_end ? new Date(timeline.window_end).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '现在';
 
-  const catOrder = ['offline', 'asleep', 'driving', 'charging', 'sentry_mode', 'online', 'preheat_prep', 'app_or_external_wake', 'external_wake'];
+  const catOrder = ['offline', 'asleep', 'driving', 'charging', 'sentry_mode', 'online', 'ota_update', 'short_move', 'preheat_prep', 'app_or_external_wake', 'external_wake'];
   const legendHtml = catOrder
     .map((key) => {
       const m = meta[key];
       const item = byCat[key];
-      const isWakeOverlay = key === 'external_wake' || key === 'app_or_external_wake' || key === 'preheat_prep';
+      const isWakeOverlay = key === 'external_wake' || key === 'app_or_external_wake' || key === 'preheat_prep' || key === 'short_move';
       const isZero = isWakeOverlay ? !(item && item.count) : !(item && Number(item.minutes || 0) > 0);
       const ratioStr = isWakeOverlay
         ? (item && item.count ? `${item.count} 次 (${fmtDuration(item.minutes)})` : '0 次')
@@ -7299,11 +7301,11 @@ function buildSleepBriefingData(overrideTlHours = null) {
   const tlNormalWakeCount = Number(byCat.app_or_external_wake?.count || 0);
   const tlExtWakeCount = Number(byCat.external_wake?.count || 0);
 
-  const catOrder = ['offline', 'asleep', 'driving', 'charging', 'sentry_mode', 'online', 'preheat_prep', 'app_or_external_wake', 'external_wake'];
+  const catOrder = ['offline', 'asleep', 'driving', 'charging', 'sentry_mode', 'online', 'ota_update', 'short_move', 'preheat_prep', 'app_or_external_wake', 'external_wake'];
   const tlItems = catOrder.map((key) => {
     const m = tlMeta[key];
     const it = byCat[key];
-    const isWake = key === 'external_wake' || key === 'app_or_external_wake' || key === 'preheat_prep';
+    const isWake = key === 'external_wake' || key === 'app_or_external_wake' || key === 'preheat_prep' || key === 'short_move';
     const isZero = isWake ? !(it && it.count) : !(it && Number(it.minutes || 0) > 0);
     const valStr = isWake
       ? (it && it.count ? `${it.count} 次 (${fmtDuration(it.minutes)})` : '0 次')
@@ -8123,7 +8125,7 @@ async function loadReportsView() {
           : '--';
         return `
       <tr>
-        <td><div class="ota-ver-cell"><button type="button" class="ota-ver-link" data-ota-ver="${escapeHtml(ver)}" title="点击查看离线图文发行说明与个人备注">${escapeHtml(ver)}</button></div></td>
+        <td><div class="ota-ver-cell"><button type="button" class="ota-ver-link" data-ota-ver="${escapeHtml(ver)}" data-ota-prev-ver="${escapeHtml(u.prev_version || '')}" title="点击查看离线图文发行说明与个人备注">${escapeHtml(ver)}</button></div></td>
         <td class="audit-tl-mono">${escapeHtml((u.start_date_local || '--').slice(0, 16))}</td>
         <td>${escapeHtml(durText)}</td>
         <td>${escapeHtml(gapText)}</td>
@@ -8144,7 +8146,7 @@ async function loadReportsView() {
           ? `<span style="color:${getTempColor(tempVal)};font-weight:700;">${fmtNum(tempVal, 1)} °C</span>`
           : '--';
         return `
-      <div class="ota-mcard" data-ota-ver="${escapeHtml(ver)}" role="button" tabindex="0">
+      <div class="ota-mcard" data-ota-ver="${escapeHtml(ver)}" data-ota-prev-ver="${escapeHtml(u.prev_version || '')}" role="button" tabindex="0">
         <div class="ota-mcard-head">
           <span class="ota-mcard-ver">${escapeHtml(ver)} ›</span>
           <span class="ota-mcard-date">${escapeHtml((u.start_date_local || '--').slice(0, 16))}</span>
@@ -8346,7 +8348,7 @@ async function loadReportsView() {
     }
 
     container.querySelectorAll('[data-ota-ver]').forEach((btn) => {
-      btn.addEventListener('click', () => openOtaNotesModal(btn.dataset.otaVer, false));
+      btn.addEventListener('click', () => openOtaNotesModal(btn.dataset.otaVer, false, btn.dataset.otaPrevVer || null));
     });
     container.querySelectorAll('[data-report-drive-id]').forEach((card) => {
       const go = () => openDriveDetailModal(Number(card.dataset.reportDriveId));
@@ -9131,7 +9133,7 @@ const GUIDE_SECTIONS = [
     id: 'changelog',
     title: '⑫ 版本演进与关于',
     short: '⑫ 版本与关于',
-    badge: 'v20261231e',
+    badge: 'v20270102c',
     html: `
       <div class="guide-about-card">
         <div class="guide-about-top">
@@ -9143,7 +9145,7 @@ const GUIDE_SECTIONS = [
           <div>
             <div class="guide-about-brand-line">
               <span class="guide-about-brand">Tesla Pulse</span>
-              <span class="guide-cl-ver">v20261231e</span>
+              <span class="guide-cl-ver">v20270102c</span>
             </div>
             <div class="guide-about-sub">由 Ou × Gemini × Antigravity 合力完成</div>
           </div>
@@ -9158,6 +9160,12 @@ const GUIDE_SECTIONS = [
       <h4>版本演进时间轴</h4>
       <div class="guide-changelog-tl">
         <div class="guide-cl-item is-latest">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20270102c</span><span class="guide-cl-date">2027-01-02</span><span class="guide-cl-cat is-perf">设置秒开 + 采集/休眠/OTA 精修</span></div>
+          <div class="guide-cl-title">「采集与设置」非阻塞秒开 + 轻检转在线立即拉首帧 + OTA 跨版展开 + 休眠审计免误报</div>
+          <p class="guide-cl-desc">① 消除 <code>/api/system/db-stats</code> 对千万行 <code>positions</code>/<code>charges</code> 的全表 <code>COUNT(*)</code> 扫描并改造设置页为非阻塞异步水合；② 轻检确认车辆由 <code>asleep/offline</code> 转为 <code>online</code> 后立即拉取首帧 <code>vehicle_data</code>（消除 15 秒盲等，遇 408 缓存滞后直接回退 60 秒防唤醒），瞬时 DNS 抖动单次降级 <code>WARNING</code>；③ OTA 发行说明关联上一安装版本 <code>prev_version</code> 精确展开跨版本区间；④ 休眠审计新增「OTA 系统更新」（更新前 5m～完成后 30m）与「短时用车/挪车」（微位移/短行程/解锁/车门/车内有人）豁免分类，避免误标红条异常外部唤醒。</p>
+        </div>
+        <div class="guide-cl-item">
           <span class="guide-cl-dot"></span>
           <div class="guide-cl-head"><span class="guide-cl-ver">v20261231e</span><span class="guide-cl-date">2026-12-31</span><span class="guide-cl-cat is-fix">地图修复 + 足迹秒开</span></div>
           <div class="guide-cl-title">修复 Safari 全站地图空白 + 足迹轨迹预计算提速 + 审计时长人性化</div>
@@ -9357,14 +9365,14 @@ const GUIDE_SECTIONS = [
         </div>
       </div>
     `,
-    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20261231e\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20261231e\`：移除 .map-box isolation: isolate 根治 Safari 高德 WebGL 地图空白（同时保留手机端底栏防遮挡）并补齐失败可见提示；新增 drive_track_summaries 预计算抽稀轨迹表与水位缓存消除足迹页慢查询；行程审计间隔时长升级为秒/分/小时/天人性化显示。\n- \`v20261231d\`：drive_energy_stats 后台回填升级为 fetchmany 严格流式分块与 8 MB 缓存上限并隔离单批异常；修复 apiFetch 缺失 Content-Type: application/json 导致的 422 报错与归档/恢复/合并按钮提示静默吞错问题，补齐加载态与中文错误提示。\n- \`v20261231c\`：电池健康与全季能耗页新增增量预计算汇总表 drive_energy_stats（后台低锁分批回填 + 实时增量更新）与水位单飞缓存，彻底消灭速度电耗/动能回收冷扫描；行程里程审计补齐「已知/归档」消警恢复与带安全锁的相邻误切行程一键原子合并。\n- \`v20261231b\`：行驶中单次 HTTP 408/网络超时不再切断行程（180 秒宽限：轻检 online 保持并短间隔重试，offline 仅轻检探测，asleep 立即结束，超时按最后有效帧收尾）；新增行程里程审计（行程前漏计、单程表显偏差、末段尾差，含通俗归因、行程页摘要条与明细、列表/详情徽章、电池页未记录里程一键直达、行程结束实时自检与推送提示）。\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
+    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20270102c\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20270102c\`：设置页消除千万级表扫描并改为非阻塞异步水合；轻检转 online 立即拉取首帧 vehicle_data（消除 15 秒盲等且遇 408 缓存滞后直接回退 60 秒防唤醒）；采集器瞬时 DNS 抖动降级 WARNING；OTA 发行说明按 prev_version 展开跨版本区间；休眠审计新增 OTA 系统更新与短时用车/挪车豁免分类，消除误标红条异常外部唤醒。\n- \`v20261231e\`：移除 .map-box isolation: isolate 根治 Safari 高德 WebGL 地图空白（同时保留手机端底栏防遮挡）并补齐失败可见提示；新增 drive_track_summaries 预计算抽稀轨迹表与水位缓存消除足迹页慢查询；行程审计间隔时长升级为秒/分/小时/天人性化显示。\n- \`v20261231d\`：drive_energy_stats 后台回填升级为 fetchmany 严格流式分块与 8 MB 缓存上限并隔离单批异常；修复 apiFetch 缺失 Content-Type: application/json 导致的 422 报错与归档/恢复/合并按钮提示静默吞错问题，补齐加载态与中文错误提示。\n- \`v20261231c\`：电池健康与全季能耗页新增增量预计算汇总表 drive_energy_stats（后台低锁分批回填 + 实时增量更新）与水位单飞缓存，彻底消灭速度电耗/动能回收冷扫描；行程里程审计补齐「已知/归档」消警恢复与带安全锁的相邻误切行程一键原子合并。\n- \`v20261231b\`：行驶中单次 HTTP 408/网络超时不再切断行程（180 秒宽限：轻检 online 保持并短间隔重试，offline 仅轻检探测，asleep 立即结束，超时按最后有效帧收尾）；新增行程里程审计（行程前漏计、单程表显偏差、末段尾差，含通俗归因、行程页摘要条与明细、列表/详情徽章、电池页未记录里程一键直达、行程结束实时自检与推送提示）。\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
   },
 ];
 
 function formatGuideMarkdown() {
   return [
     '# Tesla Pulse 使用说明手册',
-    '> 版本：v20261231e ｜ 由 Ou × Gemini × Antigravity 合力完成',
+    '> 版本：v20270102c ｜ 由 Ou × Gemini × Antigravity 合力完成',
     '',
     ...GUIDE_SECTIONS.map((s) => `${s.md}\n`),
   ].join('\n');
@@ -9397,7 +9405,7 @@ function openUserGuideModal(initialSectionId = null) {
       <div class="guide-content" id="guide-content">${bodyHtml}</div>
     </div>
     <div class="guide-footer">
-      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20261231e 同步</span>
+      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20270102c 同步</span>
       <div class="briefing-footer-actions">
         <button type="button" id="guide-copy-md-btn" class="btn btn-primary btn-sm">一键复制 Markdown 手册</button>
         <button type="button" id="guide-close-btn" class="btn btn-secondary btn-sm">关闭</button>
@@ -9405,7 +9413,7 @@ function openUserGuideModal(initialSectionId = null) {
     </div>
   `;
 
-  openModal('Tesla Pulse 产品使用手册', '版本 v20261231e · 零基础车主完整图文指南', html);
+  openModal('Tesla Pulse 产品使用手册', '版本 v20270102c · 零基础车主完整图文指南', html);
   const box = document.getElementById('modal-box');
   if (box) box.classList.add('modal-guide');
 
@@ -9684,7 +9692,7 @@ function isOtaMaintenanceTitle(title) {
 const OTA_MAINT_SHIELD_SVG =
   '<svg class="ota-maint-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></svg>';
 
-async function openOtaNotesModal(version, refresh = false) {
+async function openOtaNotesModal(version, refresh = false, prevVersion = null) {
   openModal(
     `OTA ${version} 发行说明`,
     refresh ? '正在同步发行说明与本地归档配图...' : '正在加载发行说明与个人备注...',
@@ -9694,11 +9702,17 @@ async function openOtaNotesModal(version, refresh = false) {
   const controller = new AbortController();
   const timeoutTimer = setTimeout(() => controller.abort(), 15000);
   try {
-    const url = `/api/ota/${encodeURIComponent(version)}/notes${refresh ? '?refresh=1' : ''}`;
+    const qs = new URLSearchParams();
+    if (refresh) qs.set('refresh', '1');
+    if (STATE.carId) qs.set('car_id', String(STATE.carId));
+    if (prevVersion) qs.set('prev_version', String(prevVersion));
+    const qsStr = qs.toString();
+    const url = `/api/ota/${encodeURIComponent(version)}/notes${qsStr ? `?${qsStr}` : ''}`;
     const res = await apiFetch(url, { signal: controller.signal });
     clearTimeout(timeoutTimer);
     const highlights = Array.isArray(res.highlights) ? res.highlights : [];
     const curVer = String(res.version || version).trim();
+    const effPrevVer = String(res.prev_version || prevVersion || '').trim();
     const isDark = STATE.theme === 'dark';
     const textOnly = localStorage.getItem('tesla_pulse_ota_text_only') === '1';
 
@@ -9759,7 +9773,7 @@ async function openOtaNotesModal(version, refresh = false) {
       : '<div class="empty-state" style="padding:18px;">暂未获取到该版本的中文更新内容，可点击「重新同步」或稍后再试。</div>';
 
     const srcText = res.source === 'tesla_official' ? '特斯拉官方发行说明' : 'Tessie 中文归档';
-    const subParts = [`版本 ${curVer}`];
+    const subParts = [effPrevVer ? `由 ${effPrevVer} 升级至 ${curVer}` : `版本 ${curVer}`];
     if (res.release_date) subParts.push(`发布于 ${res.release_date}`);
     if (res.fetched_at) subParts.push(`归档于 ${fmtBeijingTime(res.fetched_at).slice(0, 10)}`);
     subParts.push(srcText);
@@ -9855,7 +9869,7 @@ async function openOtaNotesModal(version, refresh = false) {
     });
 
     document.getElementById('ota-modal-close-btn')?.addEventListener('click', closeModal);
-    document.getElementById('ota-refresh-btn')?.addEventListener('click', () => openOtaNotesModal(version, true));
+    document.getElementById('ota-refresh-btn')?.addEventListener('click', () => openOtaNotesModal(version, true, effPrevVer || null));
     document.getElementById('ota-custom-note-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const btn = document.getElementById('ota-save-note-btn');
@@ -9894,7 +9908,7 @@ async function openOtaNotesModal(version, refresh = false) {
         `
       );
       document.getElementById('modal-box')?.classList.add('modal-ota');
-      document.getElementById('ota-retry-btn')?.addEventListener('click', () => openOtaNotesModal(version, refresh));
+      document.getElementById('ota-retry-btn')?.addEventListener('click', () => openOtaNotesModal(version, refresh, prevVersion));
     }
   }
 }
@@ -10637,24 +10651,17 @@ function renderAutoBackupSectionHtml(backupInfo, isAdmin) {
 
 async function loadSettingsView() {
   const container = document.getElementById('settings-content');
+  const renderSeq = (STATE.settingsRenderSeq || 0) + 1;
+  STATE.settingsRenderSeq = renderSeq;
   try {
     const logCat = STATE.logCategory || 'key';
-    const localSub = await _getCurrentPushSubscription();
-    const envHint = detectDeviceHint();
-    const pushHeaders = {};
-    if (localSub && localSub.endpoint) {
-      pushHeaders['X-Push-Endpoint'] = localSub.endpoint;
-      if (envHint) pushHeaders['X-Device-Hint'] = encodeURIComponent(envHint);
-    }
-    const [collector, logsRes, settings, dbStats, accountsRes, pushCfg, backupInfo] = await Promise.all([
+    // Phase 1: Fast core paint — only await lightweight control/config/account endpoints
+    const [collector, settings, accountsRes] = await Promise.all([
       apiFetch('/api/collector/status'),
-      apiFetch(`/api/collector/logs?limit=150&category=${encodeURIComponent(logCat)}`),
       apiFetch('/api/settings'),
-      apiFetch('/api/system/db-stats').catch(() => null),
       apiFetch('/api/auth/accounts').catch(() => null),
-      apiFetch('/api/push/config', { headers: pushHeaders }).catch(() => null),
-      apiFetch('/api/backup/config').catch(() => null),
     ]);
+    if (renderSeq !== STATE.settingsRenderSeq) return;
     updateSidebarStatusDot(collector);
     const currentRole = accountsRes?.current_user?.role || 'admin';
     STATE.currentRole = currentRole;
@@ -10662,27 +10669,11 @@ async function loadSettingsView() {
 
     const isEnabled = Boolean(collector.enabled);
     const statusText = isEnabled ? '运行中（实时采集）' : '已暂停';
-    const logCounts = logsRes.counts || { all: 0, key: 0, errors: 0, heartbeat: 0 };
-    const foldEnabled = logCat === 'all' || logCat === 'heartbeat';
-    const logsHtml = renderAuditLogsHtml(logsRes.items || [], foldEnabled);
     const stateDurText = collector.state_duration_seconds != null ? `已持续 ${fmtSecondsDuration(collector.state_duration_seconds)}` : '';
     const todayReq = Number(collector.today_requests_count ?? collector.requests_count ?? 0);
     const tokenStatusLabel = collector.token_invalid ? '已失效' : collector.has_token ? '有效' : '未配置';
     const tokenStatusCls = collector.token_invalid ? 'is-danger' : collector.has_token ? 'is-ok' : 'is-muted';
     const avgMsSub = collector.avg_response_ms != null ? ` · 均耗时 ${fmtSep(collector.avg_response_ms, 0)} ms` : '';
-    const dbTablesList = Array.isArray(dbStats?.tables) ? dbStats.tables : [];
-    const dbRowByName = {};
-    dbTablesList.forEach((t) => { dbRowByName[t.table] = Number(t.row_count ?? 0); });
-    const coreSummaryChips = [
-      { label: '行程', key: 'drives' },
-      { label: '充电', key: 'charging_processes' },
-      { label: '轨迹点', key: 'positions' },
-      { label: '状态', key: 'states' },
-    ]
-      .filter((c) => dbRowByName[c.key] != null)
-      .map((c) => `<span class="db-core-chip">${c.label} <strong>${fmtSep(dbRowByName[c.key], 0)}</strong></span>`)
-      .join('<span class="db-core-dot">·</span>');
-    const tablesOpen = Boolean(STATE.settingsDbTablesOpen);
     const splitCoreMeta = (tblName) => {
       const m = CORE_TABLE_META[tblName];
       if (!m) return { zh: tblName, en: tblName, desc: tblName };
@@ -10693,24 +10684,6 @@ async function loadSettingsView() {
         desc: m.desc || tblName,
       };
     };
-    const dbKvRowsHtml = dbTablesList
-      .map((t) => {
-        const meta = splitCoreMeta(t.table);
-        return `
-          <div class="db-kv-row">
-            <span class="db-kv-name">
-              <span class="db-kv-zh">${escapeHtml(meta.zh)}</span>
-              <code class="db-kv-en">${escapeHtml(meta.en)}</code>
-              ${tipIcon(meta.desc)}
-            </span>
-            <strong class="db-kv-val">${fmtSep(t.row_count ?? 0, 0)}</strong>
-          </div>`;
-      })
-      .join('');
-    const rawArch = dbStats?.raw_archive_stats || null;
-    const rawArchSummaryHtml = rawArch
-      ? ` <span class="db-ov-sep">·</span> 原始遥测归档 <strong title="100% 脱敏原始 vehicle_data 差异压缩归档（telemetry_raw_archives）">${fmtSep(rawArch.row_count || 0, 0)}</strong> 条 <span class="db-ov-dim">(${fmtNum(rawArch.compressed_mb, 2)} MB / 压缩率 ${fmtNum(rawArch.compression_ratio_pct, 0)}%)</span>`
-      : '';
 
     const exportOptions = EXPORTABLE_TABLES.map((t) => `<option value="${t.id}">${escapeHtml(t.label)}</option>`).join('');
 
@@ -10758,12 +10731,12 @@ async function loadSettingsView() {
           <button type="button" id="refresh-logs-btn" class="btn btn-ghost btn-sm" style="flex-shrink:0;white-space:nowrap;">刷新日志</button>
         </div>
         <div class="log-filter-pills" id="log-filter-pills">
-          <button type="button" class="log-pill ${logCat === 'key' ? 'active' : ''}" data-log-cat="key">关键与异常 <span class="log-pill-cnt">${fmtSep(logCounts.key ?? 0, 0)}</span></button>
-          <button type="button" class="log-pill ${logCat === 'all' ? 'active' : ''}" data-log-cat="all">全部 <span class="log-pill-cnt">${fmtSep(logCounts.all ?? 0, 0)}</span></button>
-          <button type="button" class="log-pill ${logCat === 'errors' ? 'active' : ''}" data-log-cat="errors">仅异常 <span class="log-pill-cnt">${fmtSep(logCounts.errors ?? 0, 0)}</span></button>
-          <button type="button" class="log-pill ${logCat === 'heartbeat' ? 'active' : ''}" data-log-cat="heartbeat">轻检心跳 <span class="log-pill-cnt">${fmtSep(logCounts.heartbeat ?? 0, 0)}</span></button>
+          <button type="button" class="log-pill ${logCat === 'key' ? 'active' : ''}" data-log-cat="key">关键与异常 <span class="log-pill-cnt" data-log-cnt="key">--</span></button>
+          <button type="button" class="log-pill ${logCat === 'all' ? 'active' : ''}" data-log-cat="all">全部 <span class="log-pill-cnt" data-log-cnt="all">--</span></button>
+          <button type="button" class="log-pill ${logCat === 'errors' ? 'active' : ''}" data-log-cat="errors">仅异常 <span class="log-pill-cnt" data-log-cnt="errors">--</span></button>
+          <button type="button" class="log-pill ${logCat === 'heartbeat' ? 'active' : ''}" data-log-cat="heartbeat">轻检心跳 <span class="log-pill-cnt" data-log-cnt="heartbeat">--</span></button>
         </div>
-        <div id="collector-logs-box" class="log-box">${logsHtml}</div>
+        <div id="collector-logs-box" class="log-box"><div class="empty-state" style="padding:16px;"><span class="spinner-inline"></span> 正在加载采集审计日志...</div></div>
       </div>
 
       <!-- Zone 2: 1:1 Two-Column Config & Security -->
@@ -10931,8 +10904,18 @@ async function loadSettingsView() {
         </div>
       </div>
 
-      <!-- Zone 2.5: Web Push Notification System -->
-      ${renderPushSettingsCardHtml(pushCfg, isAdmin, Boolean(pushCfg && Array.isArray(pushCfg.subscriptions) && pushCfg.subscriptions.some((s) => s.is_current)))}
+      <!-- Zone 2.5: Web Push Notification System (Async Non-Blocking Hydration) -->
+      <div id="settings-push-slot">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">手机实时推送通知（PWA Web Push）</h3>
+              <span class="card-subtitle">正在读取推送配置与已订阅设备...</span>
+            </div>
+          </div>
+          <div class="empty-state" style="padding:14px;"><span class="spinner-inline"></span> 加载中...</div>
+        </div>
+      </div>
 
       <!-- Zone 3: SQLite Data Center (Full Width) -->
       <div class="card">
@@ -10944,42 +10927,19 @@ async function loadSettingsView() {
         </div>
 
         <div class="db-overview-bar">
-          <div class="db-overview-main">
-            ${dbStats ? `
-              <div class="db-overview-line">
-                库体积 <strong>${fmtSep(dbStats.db_size_mb, 1)} MB</strong>
-                <span class="db-ov-sep">·</span>
-                总行数 <strong>${fmtSep(dbStats.total_rows || 0, 0)}</strong>
-                ${rawArchSummaryHtml}
-              </div>
-            ` : '<div class="db-overview-line">暂无数据库统计信息</div>'}
-            <div class="db-overview-sub">
-              ${
-                dbStats?.latest_backup
-                  ? `最近备份：${escapeHtml(fmtBeijingTime(dbStats.latest_backup.mtime))}（${fmtSep(dbStats.latest_backup.size_mb, 1)} MB）`
-                  : '最近备份：暂无热备份记录'
-              }
-            </div>
+          <div class="db-overview-main" id="settings-db-overview-main">
+            <div class="db-overview-line"><span class="spinner-inline"></span> 正在统计数据库体积与表行数...</div>
+            <div class="db-overview-sub">最近备份：查询中...</div>
           </div>
           <button type="button" id="safe-hot-backup-btn" class="btn btn-primary btn-sm db-backup-btn">安全热备份（SQLite Online Backup API）</button>
         </div>
         <div id="backup-result-banner" class="hidden" style="margin-bottom:14px;"></div>
 
-        ${renderAutoBackupSectionHtml(backupInfo, isAdmin)}
+        <div id="settings-backup-slot">
+          <div class="empty-state" style="padding:12px;"><span class="spinner-inline"></span> 正在加载自动备份计划与快照列表...</div>
+        </div>
 
-        ${dbStats ? `
-          <div class="db-stats-panel">
-            <button type="button" id="db-core-tables-toggle" class="db-core-toggle-bar${tablesOpen ? ' open' : ''}" aria-expanded="${tablesOpen ? 'true' : 'false'}" aria-controls="db-core-tables-panel">
-              <span class="db-core-summary">${coreSummaryChips || `共 ${dbTablesList.length} 张核心表`}</span>
-              <span class="db-core-toggle-label">${tablesOpen ? '收起 ▴' : `展开全部 ${dbTablesList.length} 张核心表 ▾`}</span>
-            </button>
-            <div id="db-core-tables-panel" class="db-tbl-panel${tablesOpen ? ' open' : ''}">
-              <div class="db-tbl-panel-inner">
-                <div class="db-kv-grid">${dbKvRowsHtml}</div>
-              </div>
-            </div>
-          </div>
-        ` : ''}
+        <div id="settings-db-tables-slot"></div>
 
         <div class="settings-io-grid">
           <div class="settings-io-card">
@@ -11026,7 +10986,7 @@ async function loadSettingsView() {
       </div>
 
       <footer class="settings-credits-footer">
-        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20261231e</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
+        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20270102c</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
         <button type="button" id="settings-open-changelog-btn" class="settings-credits-link">查看版本更新明细 ↗</button>
       </footer>
     `;
@@ -11036,90 +10996,254 @@ async function loadSettingsView() {
       openUserGuideModal('changelog');
     });
 
-    // Bind Web Push notification settings card
-    bindPushSettingsCardEvents(pushCfg, isAdmin);
-
-    // Bind Auto Backup Schedule & Snapshot Manager events
-    const bkFreqEl = document.getElementById('backup-auto-freq');
-    const bkWdWrap = document.getElementById('backup-auto-weekday-wrap');
-    if (bkFreqEl && bkWdWrap) {
-      bkFreqEl.addEventListener('change', () => {
-        bkWdWrap.classList.toggle('hidden', bkFreqEl.value !== 'weekly');
-      });
-    }
-    document.getElementById('save-backup-config-btn')?.addEventListener('click', async () => {
-      const saveBtn = document.getElementById('save-backup-config-btn');
-      const payload = {
-        enabled: Boolean(document.getElementById('backup-auto-enabled')?.checked),
-        frequency: document.getElementById('backup-auto-freq')?.value || 'daily',
-        weekday: Number(document.getElementById('backup-auto-weekday')?.value ?? 6),
-        time: document.getElementById('backup-auto-time')?.value || '01:30',
-        keep_count: Number(document.getElementById('backup-auto-keep')?.value ?? 2),
-      };
-      if (saveBtn) {
-        saveBtn.disabled = true;
-        saveBtn.textContent = '保存中...';
+    // Phase 2: Independent Non-Blocking Async Hydrators (isolated error handling per section)
+    const hydrateLogs = async (cat = STATE.logCategory || 'key') => {
+      const box = document.getElementById('collector-logs-box');
+      if (box) {
+        box.innerHTML = '<div class="empty-state" style="padding:16px;"><span class="spinner-inline"></span> 正在加载采集审计日志...</div>';
       }
+      document.querySelectorAll('#log-filter-pills .log-pill').forEach((p) => {
+        p.classList.toggle('active', (p.dataset.logCat || 'key') === cat);
+      });
       try {
-        await apiFetch('/api/backup/config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+        const logsRes = await apiFetch(`/api/collector/logs?limit=150&category=${encodeURIComponent(cat)}`);
+        if (renderSeq !== STATE.settingsRenderSeq) return;
+        const logCounts = logsRes?.counts || { all: 0, key: 0, errors: 0, heartbeat: 0 };
+        document.querySelectorAll('#log-filter-pills [data-log-cnt]').forEach((el) => {
+          const k = el.dataset.logCnt;
+          el.textContent = fmtSep(logCounts[k] ?? 0, 0);
         });
-        toast('自动安全热备份计划已保存', 'success');
-        loadSettingsView();
+        const foldEnabled = cat === 'all' || cat === 'heartbeat';
+        const logsBox = document.getElementById('collector-logs-box');
+        if (logsBox) {
+          logsBox.innerHTML = renderAuditLogsHtml(logsRes?.items || [], foldEnabled);
+          logsBox.querySelectorAll('.log-fold-summary').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const target = document.getElementById(btn.dataset.foldTarget);
+              if (!target) return;
+              target.classList.toggle('hidden');
+            });
+          });
+        }
       } catch (err) {
-        toast(`保存计划失败：${err.message}`, 'error');
-        if (saveBtn) {
-          saveBtn.disabled = false;
-          saveBtn.textContent = '保存计划';
+        if (renderSeq !== STATE.settingsRenderSeq) return;
+        const logsBox = document.getElementById('collector-logs-box');
+        if (logsBox) {
+          logsBox.innerHTML = `<div class="empty-state" style="padding:14px;">加载采集日志失败：${escapeHtml(err.message || '网络异常')} <button type="button" class="btn btn-ghost btn-sm" id="retry-logs-btn" style="margin-left:8px;">重试</button></div>`;
+          document.getElementById('retry-logs-btn')?.addEventListener('click', () => hydrateLogs(cat));
         }
       }
-    });
-    const snapToggleBtn = document.getElementById('backup-snaps-toggle');
-    const snapPanel = document.getElementById('backup-snaps-panel');
-    if (snapToggleBtn && snapPanel) {
-      snapToggleBtn.addEventListener('click', () => {
-        STATE.backupSnapshotsOpen = !STATE.backupSnapshotsOpen;
-        const open = STATE.backupSnapshotsOpen;
-        snapToggleBtn.classList.toggle('open', open);
-        snapToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-        snapPanel.classList.toggle('open', open);
-        const lbl = snapToggleBtn.querySelector('.db-core-toggle-label');
-        if (lbl) lbl.textContent = open ? '收起 ▴' : '展开管理 ▾';
-      });
-    }
-    document.querySelectorAll('.backup-snap-del-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const fname = btn.dataset.snapFile;
-        if (!fname) return;
-        if (!window.confirm(`确认永久删除历史快照「${fname}」？此操作不可撤销。`)) return;
-        btn.disabled = true;
-        try {
-          await apiFetch(`/api/backup/files/${encodeURIComponent(fname)}`, { method: 'DELETE' });
-          toast(`已删除快照：${fname}`, 'success');
-          loadSettingsView();
-        } catch (err) {
-          toast(`删除快照失败：${err.message}`, 'error');
-          btn.disabled = false;
-        }
-      });
-    });
+    };
 
-    // Bind collapsible 13 core tables toggle
-    const coreToggleBtn = document.getElementById('db-core-tables-toggle');
-    const corePanel = document.getElementById('db-core-tables-panel');
-    if (coreToggleBtn && corePanel) {
-      coreToggleBtn.addEventListener('click', () => {
-        STATE.settingsDbTablesOpen = !STATE.settingsDbTablesOpen;
-        const open = STATE.settingsDbTablesOpen;
-        coreToggleBtn.classList.toggle('open', open);
-        coreToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-        corePanel.classList.toggle('open', open);
-        const lbl = coreToggleBtn.querySelector('.db-core-toggle-label');
-        if (lbl) lbl.textContent = open ? '收起 ▴' : `展开全部 ${dbTablesList.length} 张核心表 ▾`;
-      });
-    }
+    const hydratePush = async () => {
+      const slot = document.getElementById('settings-push-slot');
+      try {
+        const localSub = await _getCurrentPushSubscription();
+        const envHint = detectDeviceHint();
+        const pushHeaders = {};
+        if (localSub && localSub.endpoint) {
+          pushHeaders['X-Push-Endpoint'] = localSub.endpoint;
+          if (envHint) pushHeaders['X-Device-Hint'] = encodeURIComponent(envHint);
+        }
+        const pushCfg = await apiFetch('/api/push/config', { headers: pushHeaders });
+        if (renderSeq !== STATE.settingsRenderSeq || !slot) return;
+        slot.innerHTML = renderPushSettingsCardHtml(
+          pushCfg,
+          isAdmin,
+          Boolean(pushCfg && Array.isArray(pushCfg.subscriptions) && pushCfg.subscriptions.some((s) => s.is_current))
+        );
+        bindPushSettingsCardEvents(pushCfg, isAdmin);
+      } catch (err) {
+        if (renderSeq !== STATE.settingsRenderSeq || !slot) return;
+        slot.innerHTML = `
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">手机实时推送通知（PWA Web Push）</h3>
+                <span class="card-subtitle">推送配置加载失败：${escapeHtml(err.message || '接口异常')}</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="retry-push-btn">重试</button>
+            </div>
+          </div>`;
+        document.getElementById('retry-push-btn')?.addEventListener('click', hydratePush);
+      }
+    };
+
+    const hydrateDbStats = async () => {
+      const ovMain = document.getElementById('settings-db-overview-main');
+      const tblSlot = document.getElementById('settings-db-tables-slot');
+      try {
+        const dbStats = await apiFetch('/api/system/db-stats');
+        if (renderSeq !== STATE.settingsRenderSeq) return;
+        const dbTablesList = Array.isArray(dbStats?.tables) ? dbStats.tables : [];
+        const dbRowByName = {};
+        dbTablesList.forEach((t) => { dbRowByName[t.table] = Number(t.row_count ?? 0); });
+        const coreSummaryChips = [
+          { label: '行程', key: 'drives' },
+          { label: '充电', key: 'charging_processes' },
+          { label: '轨迹点', key: 'positions' },
+          { label: '状态', key: 'states' },
+        ]
+          .filter((c) => dbRowByName[c.key] != null)
+          .map((c) => `<span class="db-core-chip">${c.label} <strong>${fmtSep(dbRowByName[c.key], 0)}</strong></span>`)
+          .join('<span class="db-core-dot">·</span>');
+        const tablesOpen = Boolean(STATE.settingsDbTablesOpen);
+        const dbKvRowsHtml = dbTablesList
+          .map((t) => {
+            const meta = splitCoreMeta(t.table);
+            return `
+              <div class="db-kv-row">
+                <span class="db-kv-name">
+                  <span class="db-kv-zh">${escapeHtml(meta.zh)}</span>
+                  <code class="db-kv-en">${escapeHtml(meta.en)}</code>
+                  ${tipIcon(meta.desc)}
+                </span>
+                <strong class="db-kv-val">${fmtSep(t.row_count ?? 0, 0)}</strong>
+              </div>`;
+          })
+          .join('');
+        const rawArch = dbStats?.raw_archive_stats || null;
+        const rawArchSummaryHtml = rawArch
+          ? ` <span class="db-ov-sep">·</span> 原始遥测归档 <strong title="100% 脱敏原始 vehicle_data 差异压缩归档（telemetry_raw_archives）">${fmtSep(rawArch.row_count || 0, 0)}</strong> 条 <span class="db-ov-dim">(${fmtNum(rawArch.compressed_mb, 2)} MB / 压缩率 ${fmtNum(rawArch.compression_ratio_pct, 0)}%)</span>`
+          : '';
+        if (ovMain) {
+          ovMain.innerHTML = `
+            <div class="db-overview-line">
+              库体积 <strong>${fmtSep(dbStats.db_size_mb, 1)} MB</strong>
+              <span class="db-ov-sep">·</span>
+              总行数 <strong>${fmtSep(dbStats.total_rows || 0, 0)}</strong>
+              ${rawArchSummaryHtml}
+            </div>
+            <div class="db-overview-sub">
+              ${
+                dbStats?.latest_backup
+                  ? `最近备份：${escapeHtml(fmtBeijingTime(dbStats.latest_backup.mtime))}（${fmtSep(dbStats.latest_backup.size_mb, 1)} MB）`
+                  : '最近备份：暂无热备份记录'
+              }
+            </div>`;
+        }
+        if (tblSlot) {
+          tblSlot.innerHTML = `
+            <div class="db-stats-panel">
+              <button type="button" id="db-core-tables-toggle" class="db-core-toggle-bar${tablesOpen ? ' open' : ''}" aria-expanded="${tablesOpen ? 'true' : 'false'}" aria-controls="db-core-tables-panel">
+                <span class="db-core-summary">${coreSummaryChips || `共 ${dbTablesList.length} 张核心表`}</span>
+                <span class="db-core-toggle-label">${tablesOpen ? '收起 ▴' : `展开全部 ${dbTablesList.length} 张核心表 ▾`}</span>
+              </button>
+              <div id="db-core-tables-panel" class="db-tbl-panel${tablesOpen ? ' open' : ''}">
+                <div class="db-tbl-panel-inner">
+                  <div class="db-kv-grid">${dbKvRowsHtml}</div>
+                </div>
+              </div>
+            </div>`;
+          const coreToggleBtn = document.getElementById('db-core-tables-toggle');
+          const corePanel = document.getElementById('db-core-tables-panel');
+          if (coreToggleBtn && corePanel) {
+            coreToggleBtn.addEventListener('click', () => {
+              STATE.settingsDbTablesOpen = !STATE.settingsDbTablesOpen;
+              const open = STATE.settingsDbTablesOpen;
+              coreToggleBtn.classList.toggle('open', open);
+              coreToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+              corePanel.classList.toggle('open', open);
+              const lbl = coreToggleBtn.querySelector('.db-core-toggle-label');
+              if (lbl) lbl.textContent = open ? '收起 ▴' : `展开全部 ${dbTablesList.length} 张核心表 ▾`;
+            });
+          }
+        }
+      } catch (err) {
+        if (renderSeq !== STATE.settingsRenderSeq) return;
+        if (ovMain) {
+          ovMain.innerHTML = `
+            <div class="db-overview-line">数据库统计加载失败：${escapeHtml(err.message || '接口异常')} <button type="button" class="btn btn-ghost btn-sm" id="retry-db-stats-btn" style="margin-left:8px;">重试</button></div>
+            <div class="db-overview-sub">其他设置项不受影响</div>`;
+          document.getElementById('retry-db-stats-btn')?.addEventListener('click', hydrateDbStats);
+        }
+      }
+    };
+
+    const hydrateBackup = async () => {
+      const slot = document.getElementById('settings-backup-slot');
+      try {
+        const backupInfo = await apiFetch('/api/backup/config');
+        if (renderSeq !== STATE.settingsRenderSeq || !slot) return;
+        slot.innerHTML = renderAutoBackupSectionHtml(backupInfo, isAdmin);
+        const bkFreqEl = document.getElementById('backup-auto-freq');
+        const bkWdWrap = document.getElementById('backup-auto-weekday-wrap');
+        if (bkFreqEl && bkWdWrap) {
+          bkFreqEl.addEventListener('change', () => {
+            bkWdWrap.classList.toggle('hidden', bkFreqEl.value !== 'weekly');
+          });
+        }
+        document.getElementById('save-backup-config-btn')?.addEventListener('click', async () => {
+          const saveBtn = document.getElementById('save-backup-config-btn');
+          const payload = {
+            enabled: Boolean(document.getElementById('backup-auto-enabled')?.checked),
+            frequency: document.getElementById('backup-auto-freq')?.value || 'daily',
+            weekday: Number(document.getElementById('backup-auto-weekday')?.value ?? 6),
+            time: document.getElementById('backup-auto-time')?.value || '01:30',
+            keep_count: Number(document.getElementById('backup-auto-keep')?.value ?? 2),
+          };
+          if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = '保存中...';
+          }
+          try {
+            await apiFetch('/api/backup/config', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            toast('自动安全热备份计划已保存', 'success');
+            hydrateBackup();
+          } catch (err) {
+            toast(`保存计划失败：${err.message}`, 'error');
+            if (saveBtn) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = '保存计划';
+            }
+          }
+        });
+        const snapToggleBtn = document.getElementById('backup-snaps-toggle');
+        const snapPanel = document.getElementById('backup-snaps-panel');
+        if (snapToggleBtn && snapPanel) {
+          snapToggleBtn.addEventListener('click', () => {
+            STATE.backupSnapshotsOpen = !STATE.backupSnapshotsOpen;
+            const open = STATE.backupSnapshotsOpen;
+            snapToggleBtn.classList.toggle('open', open);
+            snapToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            snapPanel.classList.toggle('open', open);
+            const lbl = snapToggleBtn.querySelector('.db-core-toggle-label');
+            if (lbl) lbl.textContent = open ? '收起 ▴' : '展开管理 ▾';
+          });
+        }
+        slot.querySelectorAll('.backup-snap-del-btn').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const fname = btn.dataset.snapFile;
+            if (!fname) return;
+            if (!window.confirm(`确认永久删除历史快照「${fname}」？此操作不可撤销。`)) return;
+            btn.disabled = true;
+            try {
+              await apiFetch(`/api/backup/files/${encodeURIComponent(fname)}`, { method: 'DELETE' });
+              toast(`已删除快照：${fname}`, 'success');
+              hydrateBackup();
+              hydrateDbStats();
+            } catch (err) {
+              toast(`删除快照失败：${err.message}`, 'error');
+              btn.disabled = false;
+            }
+          });
+        });
+      } catch (err) {
+        if (renderSeq !== STATE.settingsRenderSeq || !slot) return;
+        slot.innerHTML = `<div class="empty-state" style="padding:12px;">自动备份计划加载失败：${escapeHtml(err.message || '接口异常')} <button type="button" class="btn btn-ghost btn-sm" id="retry-backup-btn" style="margin-left:8px;">重试</button></div>`;
+        document.getElementById('retry-backup-btn')?.addEventListener('click', hydrateBackup);
+      }
+    };
+
+    // Kick off all 4 independent hydrators without blocking first paint
+    hydrateLogs(logCat);
+    hydratePush();
+    hydrateDbStats();
+    hydrateBackup();
 
     // Bind Change Own Password Modal
     document.getElementById('mobile-settings-logout-btn')?.addEventListener('click', logout);
@@ -11628,19 +11752,12 @@ async function loadSettingsView() {
       );
     });
 
-    // Bind Refresh Logs & Log Category Pills + Heartbeat Folding + Tooltip Click Toggle
-    document.getElementById('refresh-logs-btn').addEventListener('click', () => loadSettingsView());
+    // Bind Refresh Logs & Log Category Pills (lightweight in-place hydration)
+    document.getElementById('refresh-logs-btn').addEventListener('click', () => hydrateLogs(STATE.logCategory || 'key'));
     document.querySelectorAll('#log-filter-pills .log-pill').forEach((pill) => {
       pill.addEventListener('click', () => {
         STATE.logCategory = pill.dataset.logCat || 'key';
-        loadSettingsView();
-      });
-    });
-    document.querySelectorAll('.log-fold-summary').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = document.getElementById(btn.dataset.foldTarget);
-        if (!target) return;
-        target.classList.toggle('hidden');
+        hydrateLogs(STATE.logCategory);
       });
     });
 
@@ -11738,7 +11855,6 @@ async function loadSettingsView() {
         const res = await apiFetch('/api/data/backup', { method: 'POST' });
         const sizeBytes = res.size_bytes ?? res.bytes ?? 0;
         toast(`热备份完成：${res.filename}（${fmtBytes(sizeBytes)}）`, 'success', 4500);
-        await loadSettingsView();
         const banner = document.getElementById('backup-result-banner');
         if (banner) {
           banner.className = 'winter-alert';
@@ -11746,6 +11862,8 @@ async function loadSettingsView() {
           banner.style.color = 'var(--accent-green)';
           banner.innerHTML = `✓ SQLite Online Backup API 热备份成功：<strong>${escapeHtml(res.filename || 'backup.db')}</strong>（大小 ${fmtBytes(sizeBytes)}）`;
         }
+        hydrateDbStats();
+        hydrateBackup();
       } catch (err) {
         toast(`热备份失败：${err.message}`, 'error');
       } finally {

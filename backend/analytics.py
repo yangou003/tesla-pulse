@@ -170,6 +170,9 @@ _BATTERY_HEALTH_CACHE = _SingleflightCache(max_items=32)
 _TEMP_EFF_CACHE = _SingleflightCache(max_items=32)
 _MONTHLY_EFF_CACHE = _SingleflightCache(max_items=32)
 _FOOTPRINT_PLACES_CACHE = _SingleflightCache(max_items=16)
+_DB_STATS_CACHE = _SingleflightCache(max_items=8)
+_RAW_ARCHIVE_AGG_LOCK = threading.Lock()
+_RAW_ARCHIVE_AGG_STATE: dict[str, tuple[int, int, int, int]] = {}
 
 
 def _get_derived_cache_dir(conn: sqlite3.Connection) -> Path | None:
@@ -313,6 +316,9 @@ def _clear_analytics_caches() -> None:
     _TEMP_EFF_CACHE.clear()
     _MONTHLY_EFF_CACHE.clear()
     _FOOTPRINT_PLACES_CACHE.clear()
+    _DB_STATS_CACHE.clear()
+    with _RAW_ARCHIVE_AGG_LOCK:
+        _RAW_ARCHIVE_AGG_STATE.clear()
     with _FOOTPRINT_CACHE_LOCK:
         _FOOTPRINT_MEM_CACHE.clear()
     _clear_regen_savings_cache()
@@ -6545,6 +6551,9 @@ def _compute_parked_drain_full(
                 yield s_dt, e_dt, st_name
             idx += 1
 
+    # Preload OTA windows so OTA start/reboot wakes are never falsely flagged as external wakes
+    ota_windows_pd = _load_ota_windows(conn, car_id)
+
     # Preload wake_audit_events (gracefully handle older DBs without the table)
     parsed_wake_events: list[tuple[datetime, datetime | None, str, list[str], bool]] = []
     try:
@@ -6562,11 +6571,16 @@ def _compute_parked_drain_full(
             we = _parse_utc(wr["end_time"])
             if ws is not None:
                 is_ext_flag = bool(wr["is_suspected_external"])
-                if is_ext_flag and _is_preheat_prep_wake(wr["block_reasons"], wr["summary"]):
-                    is_ext_flag = False
                 ev_type_norm = str(wr["event_type"] or "")
-                if ev_type_norm == "external_wake" and _is_preheat_prep_wake(wr["block_reasons"], wr["summary"]):
-                    ev_type_norm = "preheat_prep"
+                eff_we = we if (we is not None and we >= ws) else (ws + timedelta(minutes=1))
+                if _match_ota_window(ws, eff_we, wr["summary"], ota_windows_pd):
+                    is_ext_flag = False
+                    if ev_type_norm == "external_wake":
+                        ev_type_norm = "ota_update"
+                elif _is_preheat_prep_wake(wr["block_reasons"], wr["summary"]):
+                    is_ext_flag = False
+                    if ev_type_norm == "external_wake":
+                        ev_type_norm = "preheat_prep"
                 parsed_wake_events.append(
                     (
                         ws,
@@ -8815,7 +8829,11 @@ def get_updates_timeline(
             service_days = round((win_end_dt - t1).total_seconds() / 86400.0, 1)
 
         gap_from_prev_days: float | None = None
+        prev_version: str | None = None
         if idx + 1 < len(rows):
+            prev_raw_v = rows[idx + 1]["version"]
+            prev_clean_v = clean_ota_version(prev_raw_v)
+            prev_version = prev_clean_v or (str(prev_raw_v).strip() if prev_raw_v else None)
             prev_t = _parse_utc(rows[idx + 1]["start_date"])
             if t1 and prev_t and t1 >= prev_t:
                 gap_from_prev_days = round((t1 - prev_t).total_seconds() / 86400.0, 1)
@@ -8867,6 +8885,7 @@ def get_updates_timeline(
                 "id": int(r["id"]),
                 "version": clean_v or raw_v,
                 "raw_version": raw_v,
+                "prev_version": prev_version,
                 "start_date": r["start_date"],
                 "end_date": r["end_date"],
                 "start_date_local": _to_local_iso(r["start_date"], timezone),
@@ -8920,12 +8939,18 @@ TIMELINE_CATEGORY_LABELS: dict[str, str] = {
     "charging": "充电中",
     "sentry_mode": "哨兵模式",
     "online": "在线待机",
+    "ota_update": "OTA 系统更新",
+    "short_move": "短时用车/挪车",
     "preheat_prep": "远程预热/出行准备",
     "app_or_external_wake": "App/偶发唤醒（无掉电）",
     "external_wake": "异常外部唤醒",
 }
 
 _PREHEAT_PREP_REASONS = frozenset({"is_preconditioning", "is_climate_on", "is_user_present"})
+_USER_ACTIVITY_BLOCK_REASONS = frozenset({"is_user_present", "door_open", "trunk_open", "frunk_open", "unlocked"})
+_OTA_PRE_MARGIN_MIN = 5.0
+_OTA_POST_MARGIN_MIN = 30.0
+_MILES_TO_KM_FACTOR = 1.609344
 
 
 def _is_preheat_prep_wake(block_reasons: Any, summary: Any) -> bool:
@@ -8936,6 +8961,204 @@ def _is_preheat_prep_wake(block_reasons: Any, summary: Any) -> bool:
     if "started_driving" in str(summary or "").lower():
         return True
     return False
+
+
+def _load_ota_windows(
+    conn: sqlite3.Connection,
+    car_id: int,
+    win_start_str: str | None = None,
+    win_end_str: str | None = None,
+) -> list[tuple[datetime, datetime, str]]:
+    """Return expanded OTA update windows [(start - 5m, end + 30m, label), ...] for a vehicle."""
+    windows: list[tuple[datetime, datetime, str]] = []
+    pre_pad = timedelta(minutes=_OTA_PRE_MARGIN_MIN)
+    post_pad = timedelta(minutes=_OTA_POST_MARGIN_MIN)
+    try:
+        rows = conn.execute(
+            "SELECT version, start_date, end_date FROM updates WHERE car_id = ? AND start_date IS NOT NULL ORDER BY start_date ASC",
+            (car_id,),
+        ).fetchall()
+        for r in rows:
+            s_dt = _parse_utc(r["start_date"])
+            if s_dt is None:
+                continue
+            e_dt = _parse_utc(r["end_date"]) if r["end_date"] else (s_dt + timedelta(minutes=60))
+            if e_dt is None or e_dt < s_dt:
+                e_dt = s_dt + timedelta(minutes=60)
+            ver = clean_ota_version(r["version"]) or str(r["version"] or "OTA")
+            windows.append((s_dt - pre_pad, e_dt + post_pad, ver))
+    except sqlite3.OperationalError:
+        pass
+    try:
+        st_sql = "SELECT start_date, end_date FROM states WHERE car_id = ? AND state = 'updating' AND start_date IS NOT NULL"
+        st_params: list[Any] = [car_id]
+        if win_start_str and win_end_str:
+            st_sql += " AND start_date <= ? AND (end_date IS NULL OR end_date >= ?)"
+            ws_pad = _parse_utc(win_start_str)
+            we_pad = _parse_utc(win_end_str)
+            st_params.append(_fmt_utc_iso(we_pad + timedelta(hours=1))[:19].replace("T", " ") if we_pad else win_end_str)
+            st_params.append(_fmt_utc_iso(ws_pad - timedelta(hours=1))[:19].replace("T", " ") if ws_pad else win_start_str)
+        st_rows = conn.execute(st_sql, tuple(st_params)).fetchall()
+        for r in st_rows:
+            s_dt = _parse_utc(r["start_date"])
+            if s_dt is None:
+                continue
+            e_dt = _parse_utc(r["end_date"]) if r["end_date"] else (s_dt + timedelta(minutes=60))
+            if e_dt is None or e_dt < s_dt:
+                e_dt = s_dt + timedelta(minutes=60)
+            windows.append((s_dt - pre_pad, e_dt + post_pad, "OTA"))
+    except sqlite3.OperationalError:
+        pass
+    return windows
+
+
+def _match_ota_window(
+    cs: datetime,
+    ce: datetime,
+    summary: Any,
+    ota_windows: list[tuple[datetime, datetime, str]],
+) -> str | None:
+    """Return OTA version/label if the wake interval overlaps an OTA update or reboot window."""
+    if "software_update" in str(summary or "").lower():
+        for w_s, w_e, ver in ota_windows:
+            if cs <= w_e and ce >= w_s and ver != "OTA":
+                return ver
+        return "OTA"
+    for w_s, w_e, ver in ota_windows:
+        if cs <= w_e and ce >= w_s:
+            return ver
+    return None
+
+
+def _detect_user_activity_for_wake(
+    conn: sqlite3.Connection,
+    car_id: int,
+    cs: datetime,
+    ce: datetime,
+    block_reasons: list[str],
+    summary: Any,
+) -> str | None:
+    """Detect whether a wake interval corresponds to a short car move or physical user interaction.
+
+    Uses only indexed small-table lookups (drives + telemetry_raw_archives); never full-scans positions.
+    Returns a Chinese reason string if user activity/short move is detected, else None.
+    """
+    reasons_set = set(block_reasons or [])
+    if reasons_set & _USER_ACTIVITY_BLOCK_REASONS:
+        return "车内/车门交互操作"
+
+    # 1. Check overlapping short drives (including < 0.1 km drives)
+    drv_s = (cs - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
+    drv_e = (ce + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        drv_row = conn.execute(
+            """
+            SELECT id, distance FROM drives
+            WHERE car_id = ? AND start_date <= ? AND (end_date IS NULL OR end_date >= ?)
+            LIMIT 1
+            """,
+            (car_id, drv_e, drv_s),
+        ).fetchone()
+        if drv_row is not None:
+            dist = float(drv_row["distance"] or 0.0)
+            return f"关联短程移动 ({dist:.2f} km)" if dist > 0 else "关联短时用车"
+    except sqlite3.OperationalError:
+        pass
+
+    # 2. Check indexed telemetry_raw_archives around the wake window
+    arch_s = (cs - timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
+    arch_e = (ce + timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        prev_arch = conn.execute(
+            """
+            SELECT payload_zlib FROM telemetry_raw_archives
+            WHERE car_id = ? AND date < ?
+            ORDER BY date DESC LIMIT 1
+            """,
+            (car_id, arch_s),
+        ).fetchone()
+        win_archs = conn.execute(
+            """
+            SELECT payload_zlib FROM telemetry_raw_archives
+            WHERE car_id = ? AND date >= ? AND date <= ?
+            ORDER BY date ASC LIMIT 24
+            """,
+            (car_id, arch_s, arch_e),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+
+    if not win_archs:
+        return None
+
+    def _unpack_raw(blob: Any) -> dict[str, Any]:
+        if not blob:
+            return {}
+        try:
+            return json.loads(zlib.decompress(blob).decode("utf-8"))
+        except Exception:
+            return {}
+
+    base_odo_km: float | None = None
+    if prev_arch is not None:
+        bp = _unpack_raw(prev_arch["payload_zlib"])
+        b_odo = (bp.get("vehicle_state") or {}).get("odometer")
+        if b_odo is not None:
+            try:
+                base_odo_km = float(b_odo) * _MILES_TO_KM_FACTOR
+            except (TypeError, ValueError):
+                base_odo_km = None
+
+    saw_unlock = False
+    saw_user_present = False
+    saw_door_open = False
+    saw_climate = False
+    max_odo_delta_km = 0.0
+    first_win_odo_km: float | None = None
+
+    for ar in win_archs:
+        p = _unpack_raw(ar["payload_zlib"])
+        if not p:
+            continue
+        vs = p.get("vehicle_state") or {}
+        cl = p.get("climate_state") or {}
+        if vs.get("is_user_present") is True:
+            saw_user_present = True
+        if vs.get("locked") is False:
+            saw_unlock = True
+        if any(bool(vs.get(k)) for k in ("df", "dr", "pf", "pr", "ft", "rt")):
+            saw_door_open = True
+        if cl.get("is_climate_on") is True:
+            saw_climate = True
+        raw_odo = vs.get("odometer")
+        if raw_odo is not None:
+            try:
+                cur_odo_km = float(raw_odo) * _MILES_TO_KM_FACTOR
+                if first_win_odo_km is None:
+                    first_win_odo_km = cur_odo_km
+                ref_odo = base_odo_km if base_odo_km is not None else first_win_odo_km
+                if ref_odo is not None and cur_odo_km > ref_odo:
+                    max_odo_delta_km = max(max_odo_delta_km, cur_odo_km - ref_odo)
+            except (TypeError, ValueError):
+                pass
+
+    tags: list[str] = []
+    if max_odo_delta_km >= 0.002:
+        tags.append(f"短时挪车 (+{int(round(max_odo_delta_km * 1000))} m)")
+    elif saw_unlock and max_odo_delta_km >= 0.0005:
+        tags.append(f"短时挪车/解锁 (+{int(round(max_odo_delta_km * 1000))} m)")
+    if saw_door_open:
+        tags.append("车门/后备箱开启")
+    if saw_user_present:
+        tags.append("车内有人")
+    if saw_unlock and not any("解锁" in t for t in tags):
+        tags.append("车辆解锁")
+    if saw_climate:
+        tags.append("开启空调")
+
+    if tags:
+        return " · ".join(tags)
+    return None
 
 VEHICLE_DRAIN_CHECKLIST: tuple[dict[str, str], ...] = (
     {
@@ -9194,12 +9417,16 @@ def get_state_timeline(
             }
         )
 
-    # 3. External wake & sleep_blocked events from wake_audit_events (graded: preheat_prep / neutral / severe)
+    # 3. External wake & sleep_blocked events from wake_audit_events
+    #    Graded with exemptions: ota_update / preheat_prep / short_move / neutral / severe
     external_wake_count = 0
     neutral_wake_count = 0
     severe_wake_count = 0
     preheat_prep_count = 0
+    ota_wake_count = 0
+    short_move_wake_count = 0
     tz_obj = _get_tz(timezone)
+    ota_windows = _load_ota_windows(conn, car_id, win_start_str, win_end_str)
     try:
         wake_rows = conn.execute(
             """
@@ -9244,7 +9471,14 @@ def get_state_timeline(
             if (r["start_usable_battery_level"] is not None and r["end_usable_battery_level"] is not None)
             else None
         )
-        is_prep = _is_preheat_prep_wake(r["block_reasons"], r["summary"])
+        parsed_br = _parse_block_reasons(r["block_reasons"])
+        ota_ver = _match_ota_window(s_d, e_d, r["summary"], ota_windows)
+        is_prep = False if ota_ver else _is_preheat_prep_wake(r["block_reasons"], r["summary"])
+        user_act = (
+            None
+            if (ota_ver or is_prep)
+            else _detect_user_activity_for_wake(conn, car_id, s_d, e_d, parsed_br, r["summary"])
+        )
         raw_wakes.append(
             {
                 "cs": cs,
@@ -9256,20 +9490,53 @@ def get_state_timeline(
                 "e_bat": int(round(float(r["end_battery_level"]))) if r["end_battery_level"] is not None else None,
                 "s_usable": int(round(float(r["start_usable_battery_level"]))) if r["start_usable_battery_level"] is not None else None,
                 "e_usable": int(round(float(r["end_usable_battery_level"]))) if r["end_usable_battery_level"] is not None else None,
-                "block_reasons": _parse_block_reasons(r["block_reasons"]),
+                "block_reasons": parsed_br,
                 "summary": r["summary"],
                 "local_hour": cs.astimezone(tz_obj).hour,
+                "ota_ver": ota_ver,
                 "is_preheat_prep": is_prep,
+                "user_activity": user_act,
             }
         )
 
-    non_prep_wakes = [rw for rw in raw_wakes if not rw["is_preheat_prep"]]
+    unattributed_wakes = [
+        rw for rw in raw_wakes
+        if not rw["ota_ver"] and not rw["is_preheat_prep"] and not rw["user_activity"]
+    ]
     for rw in raw_wakes:
         cs = rw["cs"]
         ce = rw["ce"]
         dur_min = rw["dur_min"]
         b_delta = rw["b_delta"]
         u_delta = rw["u_delta"]
+        if rw["ota_ver"]:
+            ota_wake_count += 1
+            ver_tag = f" {rw['ota_ver']}" if rw["ota_ver"] != "OTA" else ""
+            w_detail = f"OTA 系统更新{ver_tag}（含安装前准备与升级后重启待睡窗口），不计入异常唤醒"
+            intervals.append(
+                {
+                    "start": _fmt_utc_iso(cs),
+                    "end": _fmt_utc_iso(ce),
+                    "start_local": _to_local_iso(_fmt_utc_iso(cs), timezone),
+                    "end_local": _to_local_iso(_fmt_utc_iso(ce), timezone),
+                    "duration_min": dur_min,
+                    "category": "ota_update",
+                    "label": TIMELINE_CATEGORY_LABELS["ota_update"],
+                    "detail": w_detail,
+                    "is_suspected_external": False,
+                    "is_neutral_wake": True,
+                    "is_preheat_prep": False,
+                    "start_battery_level": rw["s_bat"],
+                    "end_battery_level": rw["e_bat"],
+                    "start_usable_battery_level": rw["s_usable"],
+                    "end_usable_battery_level": rw["e_usable"],
+                    "battery_delta": b_delta,
+                    "usable_delta": u_delta,
+                    "_priority": 4,
+                }
+            )
+            continue
+
         if rw["is_preheat_prep"]:
             preheat_prep_count += 1
             reason_zh_map = {
@@ -9305,7 +9572,34 @@ def get_state_timeline(
             )
             continue
 
-        same_24h = sum(1 for o in non_prep_wakes if abs((o["cs"] - cs).total_seconds()) <= 86400)
+        if rw["user_activity"]:
+            short_move_wake_count += 1
+            w_detail = f"正常用车/挪车（{rw['user_activity']}），不计入异常外部唤醒"
+            intervals.append(
+                {
+                    "start": _fmt_utc_iso(cs),
+                    "end": _fmt_utc_iso(ce),
+                    "start_local": _to_local_iso(_fmt_utc_iso(cs), timezone),
+                    "end_local": _to_local_iso(_fmt_utc_iso(ce), timezone),
+                    "duration_min": dur_min,
+                    "category": "short_move",
+                    "label": TIMELINE_CATEGORY_LABELS["short_move"],
+                    "detail": w_detail,
+                    "is_suspected_external": False,
+                    "is_neutral_wake": True,
+                    "is_preheat_prep": False,
+                    "start_battery_level": rw["s_bat"],
+                    "end_battery_level": rw["e_bat"],
+                    "start_usable_battery_level": rw["s_usable"],
+                    "end_usable_battery_level": rw["e_usable"],
+                    "battery_delta": b_delta,
+                    "usable_delta": u_delta,
+                    "_priority": 4,
+                }
+            )
+            continue
+
+        same_24h = sum(1 for o in unattributed_wakes if abs((o["cs"] - cs).total_seconds()) <= 86400)
         is_late_night = 0 <= rw["local_hour"] < 6
         has_soc_drop = b_delta is not None and b_delta <= -1.0
         is_severe = same_24h > 2 or dur_min > 15.0 or is_late_night or has_soc_drop
@@ -9359,10 +9653,11 @@ def get_state_timeline(
         "driving": "driving",
         "charging": "charging",
         "suspending": "online",
+        "suspended": "online",
         "asleep": "asleep",
         "offline": "offline",
         "online": "online",
-        "updating": "online",
+        "updating": "ota_update",
     }
     for r in state_rows:
         clipped = _clip(r["start_date"], r["end_date"])
@@ -9371,6 +9666,10 @@ def get_state_timeline(
         cs, ce = clipped
         raw_st = str(r["state"] or "online").strip().lower()
         cat = state_map.get(raw_st, "online")
+        detail_str = f"状态: {raw_st}"
+        if cat == "online" and _match_ota_window(cs, ce, "", ota_windows):
+            cat = "ota_update"
+            detail_str = f"OTA 升级及重启待睡窗口 ({raw_st})"
         dur_min = round((ce - cs).total_seconds() / 60.0, 1)
         intervals.append(
             {
@@ -9381,7 +9680,7 @@ def get_state_timeline(
                 "duration_min": dur_min,
                 "category": cat,
                 "label": TIMELINE_CATEGORY_LABELS.get(cat, cat),
-                "detail": f"状态: {raw_st}",
+                "detail": detail_str,
                 "is_suspected_external": False,
                 "battery_delta": None,
                 "usable_delta": None,
@@ -9391,13 +9690,14 @@ def get_state_timeline(
 
     intervals.sort(key=lambda x: (x["start"], -x["_priority"]))
 
-    # Separate overlay events (external wakes / preheat_prep) from base states so base states NEVER overlap
-    # and sum strictly <= (hours * 60) minutes.
+    # Separate overlay events (external wakes / preheat_prep / short_move / ota wake overlays) from base states
+    # so base states NEVER overlap and sum strictly <= (hours * 60) minutes.
+    _OVERLAY_WAKE_CATS = {"external_wake", "app_or_external_wake", "preheat_prep", "short_move"}
     overlay_events: list[dict[str, Any]] = []
     base_raw: list[tuple[datetime, datetime, int, dict[str, Any]]] = []
     for idx, item in enumerate(intervals):
         prio = int(item.pop("_priority", 1))
-        if item.get("category") in {"external_wake", "app_or_external_wake", "preheat_prep"}:
+        if item.get("category") in _OVERLAY_WAKE_CATS or (item.get("category") == "ota_update" and prio == 4):
             overlay_events.append(item)
             continue
         s_d = _parse_utc(item["start"])
@@ -9775,7 +10075,7 @@ def get_state_timeline(
     cat_minutes: dict[str, float] = {
         k: 0.0
         for k in TIMELINE_CATEGORY_LABELS
-        if k not in {"external_wake", "app_or_external_wake", "preheat_prep"}
+        if k not in {"external_wake", "app_or_external_wake", "preheat_prep", "short_move"}
     }
     prev_ce: datetime | None = None
     prev_end_bat: int | None = None
@@ -9938,34 +10238,27 @@ def get_state_timeline(
 
     by_category: dict[str, dict[str, Any]] = {}
     for cat, label in TIMELINE_CATEGORY_LABELS.items():
-        if cat == "preheat_prep":
-            prep_evs = [ev for ev in overlay_events if ev.get("category") == "preheat_prep"]
-            prep_mins = round(sum(float(ev["duration_min"]) for ev in prep_evs), 1)
+        if cat in {"preheat_prep", "external_wake", "app_or_external_wake", "short_move"}:
+            ov_evs = [ev for ev in overlay_events if ev.get("category") == cat]
+            ov_mins = round(sum(float(ev["duration_min"]) for ev in ov_evs), 1)
             by_category[cat] = {
                 "label": label,
-                "minutes": prep_mins,
+                "minutes": ov_mins,
                 "ratio_pct": 0.0,
-                "count": len(prep_evs),
+                "count": len(ov_evs),
             }
             continue
-        if cat == "external_wake":
-            sev_evs = [ev for ev in overlay_events if ev.get("category") == "external_wake"]
-            ext_mins = round(sum(float(ev["duration_min"]) for ev in sev_evs), 1)
+        if cat == "ota_update":
+            ov_ota = [ev for ev in overlay_events if ev.get("category") == "ota_update"]
+            base_mins = round(cat_minutes.get(cat, 0.0), 1)
+            ov_mins = round(sum(float(ev["duration_min"]) for ev in ov_ota), 1)
+            mins = base_mins if base_mins > 0 else ov_mins
+            ratio = round((base_mins / total_minutes) * 100.0, 1) if (total_minutes > 0 and base_mins > 0) else 0.0
             by_category[cat] = {
                 "label": label,
-                "minutes": ext_mins,
-                "ratio_pct": 0.0,
-                "count": len(sev_evs),
-            }
-            continue
-        if cat == "app_or_external_wake":
-            neu_evs = [ev for ev in overlay_events if ev.get("category") == "app_or_external_wake"]
-            neu_mins = round(sum(float(ev["duration_min"]) for ev in neu_evs), 1)
-            by_category[cat] = {
-                "label": label,
-                "minutes": neu_mins,
-                "ratio_pct": 0.0,
-                "count": len(neu_evs),
+                "minutes": mins,
+                "ratio_pct": ratio,
+                "count": len(ov_ota) + (1 if base_mins > 0 and not ov_ota else 0),
             }
             continue
         mins = round(cat_minutes.get(cat, 0.0), 1)
@@ -9990,6 +10283,8 @@ def get_state_timeline(
             "external_wake_count": severe_wake_count,
             "neutral_wake_count": neutral_wake_count,
             "preheat_prep_count": preheat_prep_count,
+            "ota_wake_count": ota_wake_count,
+            "short_move_wake_count": short_move_wake_count,
             "total_wake_count": external_wake_count,
             "by_category": by_category,
         },
@@ -10166,16 +10461,19 @@ def get_drain_diagnostics(
             asleep_sec += dur
     sleep_ratio_pct = round((asleep_sec / parked_sec) * 100.0, 1) if parked_sec > 0 else None
 
-    # 2. Wake audit events over last N days (graded external wakes, preheat_prep exemption, sleep timeouts, block reasons)
+    # 2. Wake audit events over last N days (graded external wakes, OTA/preheat/short_move exemptions)
     external_wake_count = 0
     neutral_external_wake_count = 0
     severe_external_wake_count = 0
     preheat_prep_wake_count = 0
+    ota_wake_count = 0
+    short_move_wake_count = 0
     sleep_timeout_count = 0
     max_sleep_enter_min = 0.0
     block_reason_counts: dict[str, int] = defaultdict(int)
     ext_wake_items: list[dict[str, Any]] = []
     tz_obj = _get_tz(timezone)
+    diag_ota_windows = _load_ota_windows(conn, car_id, win_start_str, end_dt.strftime("%Y-%m-%d %H:%M:%S"))
     try:
         wake_rows = conn.execute(
             """
@@ -10195,13 +10493,25 @@ def get_drain_diagnostics(
         ev_type = str(wr["event_type"] or "")
         dur = float(wr["duration_min"] or 0.0)
         if ev_type == "external_wake" or bool(wr["is_suspected_external"]):
+            s_dt = _parse_utc(wr["start_time"])
+            e_dt = _parse_utc(wr["end_time"]) if wr["end_time"] else (
+                (s_dt + timedelta(minutes=max(1.0, dur))) if s_dt is not None else None
+            )
+            if s_dt is not None and e_dt is not None and _match_ota_window(s_dt, e_dt, wr["summary"], diag_ota_windows):
+                ota_wake_count += 1
+                continue
             if _is_preheat_prep_wake(wr["block_reasons"], wr["summary"]):
                 preheat_prep_wake_count += 1
                 for reason in _parse_block_reasons(wr["block_reasons"]):
                     block_reason_counts[reason] += 1
                 continue
+            parsed_br = _parse_block_reasons(wr["block_reasons"])
+            if s_dt is not None and e_dt is not None and _detect_user_activity_for_wake(
+                conn, car_id, s_dt, e_dt, parsed_br, wr["summary"]
+            ):
+                short_move_wake_count += 1
+                continue
             external_wake_count += 1
-            s_dt = _parse_utc(wr["start_time"])
             local_hour = s_dt.astimezone(tz_obj).hour if s_dt is not None else 12
             has_soc_drop = (
                 wr["start_battery_level"] is not None
@@ -10322,8 +10632,15 @@ def get_drain_diagnostics(
         }
     )
 
-    # Check 3: graded external_wake (only deduct for severe wakes: >2/24h, late night 00-06, >15min, or SOC drop; exempt preheat_prep)
-    prep_note = f"（另有 {preheat_prep_wake_count} 次远程预热/出行准备已自动豁免）" if preheat_prep_wake_count > 0 else ""
+    # Check 3: graded external_wake (only deduct for severe wakes; exempt OTA, preheat_prep, short_move)
+    exempt_wake_parts: list[str] = []
+    if ota_wake_count > 0:
+        exempt_wake_parts.append(f"{ota_wake_count} 次 OTA 系统更新")
+    if preheat_prep_wake_count > 0:
+        exempt_wake_parts.append(f"{preheat_prep_wake_count} 次远程预热/出行准备")
+    if short_move_wake_count > 0:
+        exempt_wake_parts.append(f"{short_move_wake_count} 次短时用车/挪车")
+    prep_note = f"（另有 {'、'.join(exempt_wake_parts)} 已自动豁免）" if exempt_wake_parts else ""
     if severe_external_wake_count >= 5:
         ew_status, ew_sev = "fail", "high"
         _deduct("external_wake", "异常外部唤醒", 30)
@@ -10335,9 +10652,9 @@ def get_drain_diagnostics(
     elif neutral_external_wake_count >= 1:
         ew_status, ew_sev = "pass", "low"
         ew_msg = f"App/偶发唤醒·无掉电：近 {num_days} 天仅 {neutral_external_wake_count} 次偶发短时唤醒（≤15 分钟、白天、零掉电），不扣分。{prep_note}"
-    elif preheat_prep_wake_count >= 1:
+    elif exempt_wake_parts:
         ew_status, ew_sev = "pass", "low"
-        ew_msg = f"近 {num_days} 天无异常外部唤醒（含 {preheat_prep_wake_count} 次远程预热/出行准备，已自动豁免不扣分）。"
+        ew_msg = f"近 {num_days} 天无异常外部唤醒（含 {'、'.join(exempt_wake_parts)}，已自动豁免不扣分）。"
     else:
         ew_status, ew_sev = "pass", "low"
         ew_msg = f"近 {num_days} 天未侦测到外部唤醒。"
@@ -10350,6 +10667,8 @@ def get_drain_diagnostics(
             "value": severe_external_wake_count,
             "neutral_count": neutral_external_wake_count,
             "preheat_prep_count": preheat_prep_wake_count,
+            "ota_wake_count": ota_wake_count,
+            "short_move_wake_count": short_move_wake_count,
             "threshold": 1,
             "message": ew_msg,
         }
@@ -11937,8 +12256,115 @@ CORE_DB_STATS_TABLES: tuple[str, ...] = (
 )
 
 
+_LARGE_ESTIMATED_TABLES: frozenset[str] = frozenset({"positions", "charges"})
+_EXACT_COUNT_SPAN_THRESHOLD = 20_000
+
+
+def _table_max_id(conn: sqlite3.Connection, table: str) -> int:
+    try:
+        row = conn.execute(f"SELECT id FROM {table} ORDER BY id DESC LIMIT 1").fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    except sqlite3.OperationalError:
+        return 0
+
+
+def _fast_table_row_count(conn: sqlite3.Connection, table: str) -> tuple[int, bool]:
+    """Return (row_count, is_estimated) without full-scanning multi-million-row tables.
+
+    For large append-only tables (positions, charges), uses O(log N) PK endpoints
+    when the ID span exceeds _EXACT_COUNT_SPAN_THRESHOLD; smaller tables and test DBs
+    use exact COUNT(*).
+    """
+    if table in _LARGE_ESTIMATED_TABLES:
+        try:
+            max_row = conn.execute(f"SELECT id FROM {table} ORDER BY id DESC LIMIT 1").fetchone()
+            if not max_row or max_row[0] is None:
+                return 0, False
+            min_row = conn.execute(f"SELECT id FROM {table} ORDER BY id ASC LIMIT 1").fetchone()
+            max_id = int(max_row[0])
+            min_id = int(min_row[0]) if (min_row and min_row[0] is not None) else 1
+            span = max(0, max_id - min_id + 1)
+            if span > _EXACT_COUNT_SPAN_THRESHOLD:
+                return span, True
+            row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            return (int(row[0]) if row else 0), False
+        except sqlite3.OperationalError:
+            return 0, False
+    try:
+        row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+        return (int(row[0]) if row else 0), False
+    except sqlite3.OperationalError:
+        return 0, False
+
+
+def _fast_raw_archive_stats(conn: sqlite3.Connection, db_ident: str) -> dict[str, Any]:
+    """Compute telemetry_raw_archives totals incrementally by PK watermark."""
+    zero = {
+        "row_count": 0,
+        "raw_bytes": 0,
+        "compressed_bytes": 0,
+        "compressed_mb": 0.0,
+        "compression_ratio_pct": 0.0,
+    }
+    try:
+        max_id = _table_max_id(conn, "telemetry_raw_archives")
+        if max_id <= 0:
+            with _RAW_ARCHIVE_AGG_LOCK:
+                _RAW_ARCHIVE_AGG_STATE.pop(db_ident, None)
+            return zero
+
+        with _RAW_ARCHIVE_AGG_LOCK:
+            prev = _RAW_ARCHIVE_AGG_STATE.get(db_ident)
+
+        if prev is not None and prev[0] == max_id:
+            a_cnt, a_raw, a_comp = prev[1], prev[2], prev[3]
+        elif prev is not None and 0 < prev[0] < max_id:
+            ar = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(raw_bytes), 0) AS raw_b,
+                       COALESCE(SUM(compressed_bytes), 0) AS comp_b
+                FROM telemetry_raw_archives
+                WHERE id > ? AND id <= ?
+                """,
+                (prev[0], max_id),
+            ).fetchone()
+            a_cnt = prev[1] + int(ar[0] or 0) if ar else prev[1]
+            a_raw = prev[2] + int(ar[1] or 0) if ar else prev[2]
+            a_comp = prev[3] + int(ar[2] or 0) if ar else prev[3]
+            with _RAW_ARCHIVE_AGG_LOCK:
+                _RAW_ARCHIVE_AGG_STATE[db_ident] = (max_id, a_cnt, a_raw, a_comp)
+        else:
+            ar = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(raw_bytes), 0) AS raw_b,
+                       COALESCE(SUM(compressed_bytes), 0) AS comp_b
+                FROM telemetry_raw_archives
+                WHERE id <= ?
+                """,
+                (max_id,),
+            ).fetchone()
+            a_cnt = int(ar[0] or 0) if ar else 0
+            a_raw = int(ar[1] or 0) if ar else 0
+            a_comp = int(ar[2] or 0) if ar else 0
+            with _RAW_ARCHIVE_AGG_LOCK:
+                _RAW_ARCHIVE_AGG_STATE[db_ident] = (max_id, a_cnt, a_raw, a_comp)
+
+        ratio = round((1.0 - (a_comp / a_raw)) * 100.0, 1) if a_raw > 0 else 0.0
+        return {
+            "row_count": a_cnt,
+            "raw_bytes": a_raw,
+            "compressed_bytes": a_comp,
+            "compressed_mb": round(a_comp / (1024.0 * 1024.0), 2),
+            "compression_ratio_pct": max(0.0, ratio),
+        }
+    except sqlite3.OperationalError:
+        return zero
+
+
 def get_database_stats(conn: sqlite3.Connection, db_path: str | Path | None = None) -> dict[str, Any]:
-    """Return SQLite DB file size (MB) and real-time row counts across all 13 core tables."""
+    """Return SQLite DB file size (MB) and fast row counts across all 13 core tables."""
     resolved_path: Path | None = None
     if db_path is not None and str(db_path) != ":memory:":
         resolved_path = Path(db_path)
@@ -11971,20 +12397,41 @@ def get_database_stats(conn: sqlite3.Connection, db_path: str | Path | None = No
         except Exception:
             db_size_bytes = 0
 
-    tables: list[dict[str, Any]] = []
-    counts: dict[str, int] = {}
-    total_rows = 0
+    db_ident = _get_db_cache_identity(conn)
+    watermark = (
+        db_ident,
+        _table_max_id(conn, "positions"),
+        _table_max_id(conn, "charges"),
+        _table_max_id(conn, "drives"),
+        _table_max_id(conn, "states"),
+        _table_max_id(conn, "telemetry_raw_archives"),
+        int(time.monotonic() // 15),
+    )
 
-    for tbl in CORE_DB_STATS_TABLES:
-        try:
-            # Lightweight indexed COUNT(*) (SQLite uses covering PK/index B-tree scan)
-            row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
-            cnt = int(row[0]) if row else 0
-        except sqlite3.OperationalError:
-            cnt = 0
-        tables.append({"table": tbl, "row_count": cnt})
-        counts[tbl] = cnt
-        total_rows += cnt
+    def _compute_table_stats() -> dict[str, Any]:
+        tables: list[dict[str, Any]] = []
+        counts: dict[str, int] = {}
+        total_rows = 0
+        for tbl in CORE_DB_STATS_TABLES:
+            cnt, is_est = _fast_table_row_count(conn, tbl)
+            entry: dict[str, Any] = {"table": tbl, "row_count": cnt}
+            if is_est:
+                entry["estimated"] = True
+            tables.append(entry)
+            counts[tbl] = cnt
+            total_rows += cnt
+        raw_archive_stats = _fast_raw_archive_stats(conn, db_ident)
+        return {
+            "total_rows": total_rows,
+            "tables": tables,
+            "counts": counts,
+            "raw_archive_stats": raw_archive_stats,
+        }
+
+    if db_ident.startswith("mem:"):
+        cached_stats = _compute_table_stats()
+    else:
+        cached_stats, _ = _DB_STATS_CACHE.get_or_compute(watermark, _compute_table_stats)
 
     latest_backup: dict[str, Any] | None = None
     if resolved_path is not None:
@@ -12004,43 +12451,12 @@ def get_database_stats(conn: sqlite3.Connection, db_path: str | Path | None = No
             except OSError:
                 latest_backup = None
 
-    raw_archive_stats: dict[str, Any] = {
-        "row_count": 0,
-        "raw_bytes": 0,
-        "compressed_bytes": 0,
-        "compressed_mb": 0.0,
-        "compression_ratio_pct": 0.0,
-    }
-    try:
-        ar = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt,
-                   COALESCE(SUM(raw_bytes), 0) AS raw_b,
-                   COALESCE(SUM(compressed_bytes), 0) AS comp_b
-            FROM telemetry_raw_archives
-            """
-        ).fetchone()
-        if ar is not None:
-            a_cnt = int(ar[0] or 0)
-            a_raw = int(ar[1] or 0)
-            a_comp = int(ar[2] or 0)
-            ratio = round((1.0 - (a_comp / a_raw)) * 100.0, 1) if a_raw > 0 else 0.0
-            raw_archive_stats = {
-                "row_count": a_cnt,
-                "raw_bytes": a_raw,
-                "compressed_bytes": a_comp,
-                "compressed_mb": round(a_comp / (1024.0 * 1024.0), 2),
-                "compression_ratio_pct": max(0.0, ratio),
-            }
-    except sqlite3.OperationalError:
-        pass
-
     return {
         "db_size_bytes": db_size_bytes,
         "db_size_mb": round(db_size_bytes / (1024.0 * 1024.0), 2),
-        "total_rows": total_rows,
-        "tables": tables,
-        "counts": counts,
-        "raw_archive_stats": raw_archive_stats,
+        "total_rows": cached_stats["total_rows"],
+        "tables": cached_stats["tables"],
+        "counts": cached_stats["counts"],
+        "raw_archive_stats": cached_stats["raw_archive_stats"],
         "latest_backup": latest_backup,
     }

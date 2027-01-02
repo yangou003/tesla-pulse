@@ -699,7 +699,7 @@ class AuditAndP1Tests(unittest.TestCase):
         self.assertNotIn("suspending", analytics.TIMELINE_CATEGORY_LABELS)
         self.assertIn("sentry_mode", analytics.TIMELINE_CATEGORY_LABELS)
         self.assertIn("preheat_prep", analytics.TIMELINE_CATEGORY_LABELS)
-        self.assertEqual(len(analytics.TIMELINE_CATEGORY_LABELS), 9)
+        self.assertEqual(len(analytics.TIMELINE_CATEGORY_LABELS), 11)
         tl = analytics.get_state_timeline(
             self.conn,
             hours=24,
