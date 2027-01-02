@@ -2,7 +2,7 @@
  * Tesla Pulse — Main Frontend Application (ES6 Modular, Zero-Build)
  */
 
-import { MapAdapter } from '/static/map_adapter.js?v=20270102c';
+import { MapAdapter } from '/static/map_adapter.js?v=20270102d';
 import {
   SEMANTIC_COLORS,
   disposeChart,
@@ -24,7 +24,7 @@ import {
   renderTempEfficiencyChart,
   renderTpmsHistoryChart,
   resizeAllCharts,
-} from '/static/charts.js?v=20270102c';
+} from '/static/charts.js?v=20270102d';
 
 // ---------------------------------------------------------------------------
 // State & Utilities
@@ -301,19 +301,60 @@ function tipIcon(text) {
   return `<button type="button" class="tp-tip" data-tip="${escapeHtml(text)}" aria-label="说明"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.5 2.5 0 0 1 4.9.8c0 1.6-2.4 2-2.4 3.5"/><circle cx="12" cy="17" r="0.7" fill="currentColor"/></svg></button>`;
 }
 
-function renderAuditLogsHtml(items, foldHeartbeats = false) {
+function renderAuditLogsHtml(items, foldHeartbeats = false, showRaw = false) {
   const list = Array.isArray(items) ? items : [];
   if (!list.length) return '<div class="empty-state" style="padding:16px;">当前筛选下暂无日志</div>';
 
-  const renderSingle = (l) => `
+  const levelZhMap = { INFO: '信息', WARN: '警告', WARNING: '警告', ERROR: '异常', DEBUG: '调试' };
+  const stateZhMap = {
+    online: '在线',
+    driving: '行驶中',
+    charging: '充电中',
+    asleep: '休眠',
+    offline: '离线',
+    suspending: '待休眠',
+    updating: '升级中',
+    suspended: '已暂停',
+    paused: '已暂停',
+    idle: '空闲',
+    auth_failed: '认证失效',
+    unknown: '未知',
+  };
+  const stateBadgeClsMap = {
+    online: 'badge-indigo',
+    driving: 'badge-blue',
+    charging: 'badge-orange',
+    asleep: 'badge-asleep',
+    offline: 'badge-neutral',
+    suspending: 'badge-cyan',
+    suspended: 'badge-neutral',
+    paused: 'badge-neutral',
+    updating: 'badge-red',
+    auth_failed: 'badge-red',
+    idle: 'badge-neutral',
+  };
+
+  const renderSingle = (l) => {
+    const rawLvl = String(l.level || 'INFO').toUpperCase();
+    const rawSt = String(l.state || '').toLowerCase();
+    const lvlText = showRaw ? rawLvl : (l.display_level || levelZhMap[rawLvl] || rawLvl);
+    const stText = showRaw
+      ? (l.state || '')
+      : (l.display_state || stateZhMap[rawSt] || l.state || '未知');
+    const stCls = stateBadgeClsMap[rawSt] || 'badge-neutral';
+    const msgText = showRaw
+      ? (l.raw_message || l.message || '')
+      : (l.display_message || l.message || '');
+    return `
     <div class="log-row">
       <div class="log-row-meta">
         <span class="log-ts">${escapeHtml(fmtBeijingTime(l.ts || ''))}</span>
-        <span class="log-lvl ${escapeHtml(l.level || 'INFO')}">${escapeHtml(l.level || 'INFO')}</span>
-        <span class="badge badge-neutral log-state-badge" style="padding:1px 7px;font-size:11px;">${escapeHtml(l.state || '')}</span>
+        <span class="log-lvl ${escapeHtml(rawLvl)}">${escapeHtml(lvlText)}</span>
+        <span class="badge ${stCls} log-state-badge" style="padding:1px 7px;font-size:11px;">${escapeHtml(stText)}</span>
       </div>
-      <span class="log-row-msg">${escapeHtml(l.message || '')}</span>
+      <span class="log-row-msg">${escapeHtml(msgText)}</span>
     </div>`;
+  };
 
   if (!foldHeartbeats) {
     return list.map(renderSingle).join('');
@@ -9133,7 +9174,7 @@ const GUIDE_SECTIONS = [
     id: 'changelog',
     title: '⑫ 版本演进与关于',
     short: '⑫ 版本与关于',
-    badge: 'v20270102c',
+    badge: 'v20270102d',
     html: `
       <div class="guide-about-card">
         <div class="guide-about-top">
@@ -9145,7 +9186,7 @@ const GUIDE_SECTIONS = [
           <div>
             <div class="guide-about-brand-line">
               <span class="guide-about-brand">Tesla Pulse</span>
-              <span class="guide-cl-ver">v20270102c</span>
+              <span class="guide-cl-ver">v20270102d</span>
             </div>
             <div class="guide-about-sub">由 Ou × Gemini × Antigravity 合力完成</div>
           </div>
@@ -9160,6 +9201,12 @@ const GUIDE_SECTIONS = [
       <h4>版本演进时间轴</h4>
       <div class="guide-changelog-tl">
         <div class="guide-cl-item is-latest">
+          <span class="guide-cl-dot"></span>
+          <div class="guide-cl-head"><span class="guide-cl-ver">v20270102d</span><span class="guide-cl-date">2027-01-02</span><span class="guide-cl-cat is-ux">日志全中文化 + 原文切换</span></div>
+          <div class="guide-cl-title">「实时采集审计日志」全量中文化（覆盖历史全部记录）</div>
+          <p class="guide-cl-desc">新增后端纯函数翻译层 <code>log_i18n</code>，将历史与未来全部采集审计日志的级别（信息/警告/异常/调试）、状态标签（统一全站语义色）及正文（状态切换、轻检心跳、详情超时、Streaming、OTA、DNS 抖动等）全面转为简洁自然中文，去除冗余纯数字车辆 ID 适配手机竖屏，并在标题栏保留轻量「原文」切换开关方便深度排错。</p>
+        </div>
+        <div class="guide-cl-item">
           <span class="guide-cl-dot"></span>
           <div class="guide-cl-head"><span class="guide-cl-ver">v20270102c</span><span class="guide-cl-date">2027-01-02</span><span class="guide-cl-cat is-perf">设置秒开 + 采集/休眠/OTA 精修</span></div>
           <div class="guide-cl-title">「采集与设置」非阻塞秒开 + 轻检转在线立即拉首帧 + OTA 跨版展开 + 休眠审计免误报</div>
@@ -9365,14 +9412,14 @@ const GUIDE_SECTIONS = [
         </div>
       </div>
     `,
-    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20270102c\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20270102c\`：设置页消除千万级表扫描并改为非阻塞异步水合；轻检转 online 立即拉取首帧 vehicle_data（消除 15 秒盲等且遇 408 缓存滞后直接回退 60 秒防唤醒）；采集器瞬时 DNS 抖动降级 WARNING；OTA 发行说明按 prev_version 展开跨版本区间；休眠审计新增 OTA 系统更新与短时用车/挪车豁免分类，消除误标红条异常外部唤醒。\n- \`v20261231e\`：移除 .map-box isolation: isolate 根治 Safari 高德 WebGL 地图空白（同时保留手机端底栏防遮挡）并补齐失败可见提示；新增 drive_track_summaries 预计算抽稀轨迹表与水位缓存消除足迹页慢查询；行程审计间隔时长升级为秒/分/小时/天人性化显示。\n- \`v20261231d\`：drive_energy_stats 后台回填升级为 fetchmany 严格流式分块与 8 MB 缓存上限并隔离单批异常；修复 apiFetch 缺失 Content-Type: application/json 导致的 422 报错与归档/恢复/合并按钮提示静默吞错问题，补齐加载态与中文错误提示。\n- \`v20261231c\`：电池健康与全季能耗页新增增量预计算汇总表 drive_energy_stats（后台低锁分批回填 + 实时增量更新）与水位单飞缓存，彻底消灭速度电耗/动能回收冷扫描；行程里程审计补齐「已知/归档」消警恢复与带安全锁的相邻误切行程一键原子合并。\n- \`v20261231b\`：行驶中单次 HTTP 408/网络超时不再切断行程（180 秒宽限：轻检 online 保持并短间隔重试，offline 仅轻检探测，asleep 立即结束，超时按最后有效帧收尾）；新增行程里程审计（行程前漏计、单程表显偏差、末段尾差，含通俗归因、行程页摘要条与明细、列表/详情徽章、电池页未记录里程一键直达、行程结束实时自检与推送提示）。\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
+    md: `## ⑫ 版本演进与关于\n**Tesla Pulse**（\`v20270102d\`）· **由 Ou × Gemini × Antigravity 合力完成**\n- **Ou**：产品规划与实车验收\n- **Gemini**：架构设计与体验把关\n- **Antigravity**：全栈实现与持续交付\n\n### 关键里程碑\n- \`v20270102d\`：实时采集审计日志全面中文化（覆盖历史全部旧日志与未来新日志），级别/状态/原因自然通顺可读并去除冗余车辆 ID 适配手机竖屏，标题栏保留一键切换英文「原文」开关供深度排错。\n- \`v20270102c\`：设置页消除千万级表扫描并改为非阻塞异步水合；轻检转 online 立即拉取首帧 vehicle_data（消除 15 秒盲等且遇 408 缓存滞后直接回退 60 秒防唤醒）；采集器瞬时 DNS 抖动降级 WARNING；OTA 发行说明按 prev_version 展开跨版本区间；休眠审计新增 OTA 系统更新与短时用车/挪车豁免分类，消除误标红条异常外部唤醒。\n- \`v20261231e\`：移除 .map-box isolation: isolate 根治 Safari 高德 WebGL 地图空白（同时保留手机端底栏防遮挡）并补齐失败可见提示；新增 drive_track_summaries 预计算抽稀轨迹表与水位缓存消除足迹页慢查询；行程审计间隔时长升级为秒/分/小时/天人性化显示。\n- \`v20261231d\`：drive_energy_stats 后台回填升级为 fetchmany 严格流式分块与 8 MB 缓存上限并隔离单批异常；修复 apiFetch 缺失 Content-Type: application/json 导致的 422 报错与归档/恢复/合并按钮提示静默吞错问题，补齐加载态与中文错误提示。\n- \`v20261231c\`：电池健康与全季能耗页新增增量预计算汇总表 drive_energy_stats（后台低锁分批回填 + 实时增量更新）与水位单飞缓存，彻底消灭速度电耗/动能回收冷扫描；行程里程审计补齐「已知/归档」消警恢复与带安全锁的相邻误切行程一键原子合并。\n- \`v20261231b\`：行驶中单次 HTTP 408/网络超时不再切断行程（180 秒宽限：轻检 online 保持并短间隔重试，offline 仅轻检探测，asleep 立即结束，超时按最后有效帧收尾）；新增行程里程审计（行程前漏计、单程表显偏差、末段尾差，含通俗归因、行程页摘要条与明细、列表/详情徽章、电池页未记录里程一键直达、行程结束实时自检与推送提示）。\n- \`v20261231a\`：电池与休眠页零表结构深度提速：引入并发单飞锁（Singleflight）共享掉电缓存、二分查找与批量主键预取、时间轴充电点预载、动能回收按行程增量原子持久化缓存、速度电耗含自然日与库指纹原子缓存，以及低温锁电对比过滤 Streaming 残帧消除最高 21.9% 帧错配伪差值。\n- \`v20261230a\`：根治充电态 /api/overview 无界回扫千万行 positions 表导致的卡顿，改为索引读取当前充电会话剩余充满时间与目标电量并实时合并 charges 最新 SOC/续航；为温度/胎压/GPS 回退补齐 30 天有界窗口；修复手机端地图压盖底栏与免 Key OpenStreetMap 兜底底图。\n- \`v20261229g\`：首页 4 格核心驾驶舱重构（总里程含今日/本月增量、车内外双温合并、本箱电实跑、驻车/充电/行驶动态监测，移除重复 24h 静置率）；行程筛选栏移除 .filter-bar 冲突并改单一 CSS Grid 重写（≥1520px 单行、768~1519px 2 行、<768px 3 行，锁死 38px 根治撑高穿模）。\n- \`v20261229f\`：修复自动热备下拉框 SVG 箭头平铺重复与暗色时间框配色、年报手机端下拉右距；重构行程筛选栏四端响应式布局（≥1200px 单行、768~1199px 2 行、<768px 等宽日期 3 行）。\n- \`v20261229e\`：SQLite 每日自动安全热备份（默认每天 01:30 赶在 02:00 NAS 冷备与 04:00 异机备份前完成）、PRAGMA quick_check + 原子落盘 + 互斥锁 + 磁盘守卫、仅轮换清理 auto_tesla_pulse_*.db（默认保留 2 份，绝不误删手动快照），及历史快照管理界面。\n- \`v20261229d\`：零基础 12 章完全体使用手册（新增手机实时推送通知手把手、SQLite 数据中心、术语词典与 6 大安心 FAQ，全面更新总览/行程/充电/电池/休眠/年报）；修复原生 date 框在 Windows Edge/Chrome 简体中文下 yyyy/mm/日 瑕疵。\n- \`v20261229c\`：月报标题改「YYYY 年 M 月用车报告」；年报第 4 格换「里程达成率」+ 平均电耗；极值出发记录冬冷/夏热自动切换；手机竖屏顶栏双徽章通栏对齐与副注单行；OTA 弹窗工具栏压缩单行；推送设备新增机型世代特征推断。\n- \`v20261229b\`：SW 版本缓存与 HTML no-cache 根治错位；首页重构为 Tesla 驾驶舱 Bento（宽电量条+低温暂扣斜纹+4 格遥测带+胎压差微标+独立 KPI 卡）；年报升级为 Tesla Wrapped 暗色不对称海报（5:7 里程焦点+2×2 毛玻璃+减碳/绕地球圈数+同步 PNG 分享图）。\n- \`v20261229a\`：多端容器级响应式重构（@container 统一 iPhone/iPad/桌面列数）、桌面端年报头图右置综合休眠率+双色比例条与 PNG 同步、首页主卡固定左圆环+右 2×2 网格；足迹 GZip+紧凑数组+智能缓存秒开并放大 5 指标卡字号；推送已绑定设备列表支持当前本机标识、备注、单台测试与删除。\n- \`v20261228v\`：修复 iPad Safari 顶部与侧边栏 SVG 图标塌陷/消失、iPad 横屏年报断点断层及 iPhone 首页状态胶囊防裁切。\n- \`v20261228u\`：年报年度总结重设计为纯数字等高 2×2 四格 + 底部通栏高对比「综合休眠率」横条（零截断）；手机端首页车辆主卡重排为「左圆环 + 右宽双卡 + 下双温通栏」彻底消灭溢出。\n- \`v20261228t\`：行程 4 子页签与足迹控制区等宽省高、首页总里程/续航不折行与顶栏左右对齐、年报 2×2 总电费卡片等高均衡、低温锁电图表 X 轴 MM-DD 去重叠并统一冰青柱体 \`#06b6d4\`。\n- \`v20261228s\`：清除全站 10 处 color-mix() 与重复主题块，移除根元素重绘过渡卡死风险，html/body 同步具体 data-theme 与 colorScheme，全站 select 统一外观与单箭头兼容 Safari/Chrome。\n- \`v20261228r\`：Safari color-scheme 与徽章显式文字填充防暗字压暗底；远程预热改暖橘橙 \`#f97316\`、在线待机改金黄 \`#eab308\`；手机端围栏卡去孤立 ¥0.00、胎压弹窗中文四轮网格与显式 220px 图高、OTA 卡片化及说明弹窗两行工具栏对齐。\n- \`v20261228q\`：远程预热改暖珊瑚色 \`#fb7185\` 消除与低温锁电撞色；移除 OTA 冗余 RN ↗ 按钮；统一休眠主/次级徽章固定尺寸 22px；全面修复双主题下可用 SOC、休眠徽章与主题切换器激活态对比度。\n- \`v20261228p\`：iOS Web Push sw.js 加固（移除 renotify、绝对图标 URL、容错兜底）与「5秒后测试」锁屏工具；手机端全站顶栏、日志、充电 SOC/筛选、休眠 4 层流式卡片及年报 2×2 控制区全面精修。\n- \`v20261228o\`：休眠原地弹窗不强切页签、展开子段正名「App/偶发唤醒」并改为青柠黄绿 \`#84cc16\` 彻底去紫重、修复跨天重叠；新增总览胎压 30/90 天历史与压差预警弹窗、年报 OTA 续航/气温体检表及足迹轨迹线网与 5 项真实电费汇总条。\n- \`v20261228n\`：修复旧变量引用报错、首页胎压/温度回溯、APNs Web Push HTTP 400、停放地点/来源行程联查与全站色板统一，前台版本号统一去掉查询参数前缀。\n- \`v20261228m\`：手机电池筛选纵向对齐、休眠月光浅灰蓝 \`#94a3b8\`、时间轴新增 30天切换与联动。\n- \`v20261228l\`：新增版本演进与关于章节、共创署名及设置页底栏跳转。\n- \`v20261228k\`：行程三标严格分离（低温锁电/空调/电池加热）与 8 章图文产品手册。\n- \`v20261228j\`：PWA 原生 Web Push 实时通知（3 组 8 开关 + 唤醒延迟 + 夜间勿扰）。\n- \`v20261228i\`：低温锁电 FIFO 回温闭环追踪与一键跳转。\n- \`v20261228g~h\`：休眠页全量色板统一、哨兵拆分、前置零掉电剥离与子段展开。\n- \`v20261228a~f\`：DPR 零漂移热力图、PWA 封装与手机端原生精装。\n- \`v20261227b~z\`：V2 宽采严算、充电平账、电池全季能耗、行程精装与三段式主题。\n- \`Stage 1–2\`：单容器 SQLite (WAL) 建站、千万级历史迁入与零唤醒采集器上线。`,
   },
 ];
 
 function formatGuideMarkdown() {
   return [
     '# Tesla Pulse 使用说明手册',
-    '> 版本：v20270102c ｜ 由 Ou × Gemini × Antigravity 合力完成',
+    '> 版本：v20270102d ｜ 由 Ou × Gemini × Antigravity 合力完成',
     '',
     ...GUIDE_SECTIONS.map((s) => `${s.md}\n`),
   ].join('\n');
@@ -9405,7 +9452,7 @@ function openUserGuideModal(initialSectionId = null) {
       <div class="guide-content" id="guide-content">${bodyHtml}</div>
     </div>
     <div class="guide-footer">
-      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20270102c 同步</span>
+      <span class="briefing-footer-hint">所有示意图自适应亮/暗色主题 · 口径与 v20270102d 同步</span>
       <div class="briefing-footer-actions">
         <button type="button" id="guide-copy-md-btn" class="btn btn-primary btn-sm">一键复制 Markdown 手册</button>
         <button type="button" id="guide-close-btn" class="btn btn-secondary btn-sm">关闭</button>
@@ -9413,7 +9460,7 @@ function openUserGuideModal(initialSectionId = null) {
     </div>
   `;
 
-  openModal('Tesla Pulse 产品使用手册', '版本 v20270102c · 零基础车主完整图文指南', html);
+  openModal('Tesla Pulse 产品使用手册', '版本 v20270102d · 零基础车主完整图文指南', html);
   const box = document.getElementById('modal-box');
   if (box) box.classList.add('modal-guide');
 
@@ -10728,7 +10775,10 @@ async function loadSettingsView() {
 
         <div class="card-header audit-log-header" style="margin-bottom:8px;">
           <strong class="audit-log-title">实时采集审计日志<span class="audit-log-sub">（北京时间 · 自动滚动清理防膨胀）</span></strong>
-          <button type="button" id="refresh-logs-btn" class="btn btn-ghost btn-sm" style="flex-shrink:0;white-space:nowrap;">刷新日志</button>
+          <div class="audit-log-actions">
+            <button type="button" id="toggle-raw-logs-btn" class="btn btn-ghost btn-sm audit-log-raw-btn ${STATE.showRawLogs ? 'active' : ''}" aria-pressed="${STATE.showRawLogs ? 'true' : 'false'}" title="切换显示英文原始日志">原文</button>
+            <button type="button" id="refresh-logs-btn" class="btn btn-ghost btn-sm" style="flex-shrink:0;white-space:nowrap;">刷新日志</button>
+          </div>
         </div>
         <div class="log-filter-pills" id="log-filter-pills">
           <button type="button" class="log-pill ${logCat === 'key' ? 'active' : ''}" data-log-cat="key">关键与异常 <span class="log-pill-cnt" data-log-cnt="key">--</span></button>
@@ -10986,7 +11036,7 @@ async function loadSettingsView() {
       </div>
 
       <footer class="settings-credits-footer">
-        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20270102c</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
+        <span class="settings-credits-text"><strong>Tesla Pulse</strong> · <code>v20270102d</code> · 由 <strong>Ou × Gemini × Antigravity</strong> 合力完成</span>
         <button type="button" id="settings-open-changelog-btn" class="settings-credits-link">查看版本更新明细 ↗</button>
       </footer>
     `;
@@ -11014,9 +11064,11 @@ async function loadSettingsView() {
           el.textContent = fmtSep(logCounts[k] ?? 0, 0);
         });
         const foldEnabled = cat === 'all' || cat === 'heartbeat';
+        STATE.lastAuditLogItems = logsRes?.items || [];
+        STATE.lastAuditFoldEnabled = foldEnabled;
         const logsBox = document.getElementById('collector-logs-box');
         if (logsBox) {
-          logsBox.innerHTML = renderAuditLogsHtml(logsRes?.items || [], foldEnabled);
+          logsBox.innerHTML = renderAuditLogsHtml(STATE.lastAuditLogItems, foldEnabled, Boolean(STATE.showRawLogs));
           logsBox.querySelectorAll('.log-fold-summary').forEach((btn) => {
             btn.addEventListener('click', () => {
               const target = document.getElementById(btn.dataset.foldTarget);
@@ -11754,6 +11806,29 @@ async function loadSettingsView() {
 
     // Bind Refresh Logs & Log Category Pills (lightweight in-place hydration)
     document.getElementById('refresh-logs-btn').addEventListener('click', () => hydrateLogs(STATE.logCategory || 'key'));
+    const rawLogsBtn = document.getElementById('toggle-raw-logs-btn');
+    if (rawLogsBtn) {
+      rawLogsBtn.addEventListener('click', () => {
+        STATE.showRawLogs = !STATE.showRawLogs;
+        rawLogsBtn.classList.toggle('active', Boolean(STATE.showRawLogs));
+        rawLogsBtn.setAttribute('aria-pressed', STATE.showRawLogs ? 'true' : 'false');
+        const logsBox = document.getElementById('collector-logs-box');
+        if (logsBox && Array.isArray(STATE.lastAuditLogItems)) {
+          logsBox.innerHTML = renderAuditLogsHtml(
+            STATE.lastAuditLogItems,
+            Boolean(STATE.lastAuditFoldEnabled),
+            Boolean(STATE.showRawLogs),
+          );
+          logsBox.querySelectorAll('.log-fold-summary').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const target = document.getElementById(btn.dataset.foldTarget);
+              if (!target) return;
+              target.classList.toggle('hidden');
+            });
+          });
+        }
+      });
+    }
     document.querySelectorAll('#log-filter-pills .log-pill').forEach((pill) => {
       pill.addEventListener('click', () => {
         STATE.logCategory = pill.dataset.logCat || 'key';

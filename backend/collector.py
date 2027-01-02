@@ -27,6 +27,7 @@ from backend.database import (
     set_setting,
 )
 from backend.geo import calc_tou_cost, match_geofence, reverse_geocode
+from backend.log_i18n import translate_log_entry
 from backend.notifier import get_notifier
 
 try:
@@ -1669,15 +1670,17 @@ class TeslaCollector:
                 except Exception:
                     meta = None
             result.append(
-                {
-                    "id": int(r["id"]),
-                    "ts": r["ts"],
-                    "level": r["level"],
-                    "event_type": r["event_type"],
-                    "state": r["state"],
-                    "message": r["message"],
-                    "meta": meta,
-                }
+                translate_log_entry(
+                    {
+                        "id": int(r["id"]),
+                        "ts": r["ts"],
+                        "level": r["level"],
+                        "event_type": r["event_type"],
+                        "state": r["state"],
+                        "message": r["message"],
+                        "meta": meta,
+                    }
+                )
             )
         return result
 

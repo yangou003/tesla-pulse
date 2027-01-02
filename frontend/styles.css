@@ -9609,6 +9609,27 @@ body[data-theme="dark"] .tp-tip-popover {
 
 .audit-log-title {
   font-size: 13.5px;
+  min-width: 0;
+}
+
+.audit-log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.audit-log-raw-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding-inline: 10px;
+}
+
+.audit-log-raw-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .push-ios-hint {
